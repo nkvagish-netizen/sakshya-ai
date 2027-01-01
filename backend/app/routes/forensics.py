@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import mimetypes
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -10,18 +12,31 @@ from typing import Any, Literal, Optional
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse, Response
 
 from app.config import CHECKPOINT_INTERVAL, CROPS_DIR, GENESIS_HASH, PRODUCT_NAME, TEAM_NAME
 from app.models.schemas import APIError, CropRequest
 from app.security.auth import AuthPrincipal, require_host, require_observer_or_host
+from app.security.hardening import ensure_within_directory
+from app.security.offline_verifier import (
+    EVIDENCE_FORMAT,
+    EVIDENCE_FORMAT_VERSION,
+    build_evidence_package,
+    verify_evidence_package,
+)
+from app.security.verification import classify_frame_result_states, classify_verification_state
 from app.services import security_integration
 from app.services.hashing import (
     compute_dhash,
     compute_frame_hash,
     dhash_hamming_distance,
     utc_now_iso,
+)
+from app.services.pdf_report import (
+    build_structured_forensic_report,
+    compute_report_sha256,
+    generate_forensic_report_pdf,
 )
 
 router = APIRouter(prefix="/api", tags=["forensics"])
@@ -192,8 +207,9 @@ async def create_derived_crop(
 
     crop_bytes = enc.tobytes()
     crop_id = f"crop_{frame_id:05d}_{uuid.uuid4().hex[:8]}"
-    CROPS_DIR.mkdir(parents=True, exist_ok=True)
-    crop_path = CROPS_DIR / f"{crop_id}.jpg"
+    crops_root = getattr(ctx, "crops_dir", CROPS_DIR)
+    crops_root.mkdir(parents=True, exist_ok=True)
+    crop_path = ensure_within_directory(crops_root, f"{crop_id}.jpg")
     crop_path.write_bytes(crop_bytes)
 
     label = payload.label or f"DERIVED COPY (NON-ORIGINAL) — Frame #{frame_id} [{x1},{y1} {x2-x1}x{y2-y1}]"
@@ -246,7 +262,11 @@ async def get_crop_image(
     crop = ctx.db.get_crop(crop_id)
     if crop is None:
         raise APIError(404, "CROP_NOT_FOUND", f"Derived crop '{crop_id}' not found.")
-    path = Path(crop["file_path"])
+    crops_root = getattr(ctx, "crops_dir", CROPS_DIR)
+    try:
+        path = ensure_within_directory(crops_root, crop["file_path"])
+    except ValueError as exc:
+        raise APIError(403, "INVALID_FILE_PATH", "Derived crop path failed directory containment validation.") from exc
     if not path.is_file():
         raise APIError(404, "CROP_FILE_MISSING", "Derived crop image file missing on disk.")
     return FileResponse(
@@ -270,45 +290,338 @@ async def list_incidents(
     }
 
 
+def _persist_report_and_audit(
+    ctx: Any,
+    *,
+    report_id: str,
+    investigation_id: Optional[str],
+    session_id: Optional[str],
+    source_id: Optional[str],
+    filename: str,
+    fmt: str,
+    summary_classification: str,
+    report_sha256: str,
+    frame_count: int,
+    checkpoint_count: int,
+    actor: str,
+    event_type: str,
+    summary_text: str,
+) -> None:
+    ctx.db.record_report_export(
+        {
+            "report_id": report_id,
+            "investigation_id": investigation_id,
+            "session_id": session_id,
+            "source_id": source_id,
+            "filename": filename,
+            "format": fmt,
+            "summary_classification": summary_classification,
+            "report_sha256": report_sha256,
+            "frame_count": frame_count,
+            "checkpoint_count": checkpoint_count,
+            "created_by": actor,
+            "created_at": utc_now_iso(),
+        }
+    )
+    ctx.db.record_evidence_audit_event(
+        event_type=event_type,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        report_id=report_id,
+        actor=actor,
+        summary=summary_text,
+        details={"format": fmt, "report_sha256": report_sha256, "source_id": source_id},
+    )
+
+
 @router.get("/reports/export")
 async def export_verification_report(
     request: Request,
+    session_id: Optional[str] = Query(default=None),
+    investigation_id: Optional[str] = Query(default=None),
+    source_id: Optional[str] = Query(default=None),
+    record_audit: bool = Query(default=True),
+    principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
+    """Generate a complete structured forensic verification report persisted to report history."""
+    ctx = request.app.state.ctx
+    actor = principal.label or principal.role.value
+    report = build_structured_forensic_report(
+        ctx,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        source_id=source_id,
+        actor_label=actor,
+    )
+    if record_audit:
+        rep_hash = compute_report_sha256(report)
+        _persist_report_and_audit(
+            ctx,
+            report_id=report["report_id"],
+            investigation_id=report.get("investigation_id"),
+            session_id=report.get("session_id"),
+            source_id=report.get("source_id"),
+            filename=report["source_metadata"]["original_filename"],
+            fmt="json",
+            summary_classification=report["evidence_summary"]["code"],
+            report_sha256=rep_hash,
+            frame_count=int(report["source_metadata"]["frame_count"]),
+            checkpoint_count=int(report["checkpoint_summary"]["total_checkpoints"]),
+            actor=actor,
+            event_type="REPORT_EXPORTED",
+            summary_text=f"Generated JSON forensic report {report['report_id']} ({report['evidence_summary']['label']}).",
+        )
+        report["audit_trail"] = ctx.db.list_evidence_audit_events(
+            investigation_id=report.get("investigation_id"),
+            session_id=report.get("session_id"),
+            limit=100,
+        )
+    return report
+
+
+@router.get("/reports/export/pdf")
+async def export_verification_report_pdf(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+    investigation_id: Optional[str] = Query(default=None),
+    source_id: Optional[str] = Query(default=None),
+    principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> Response:
+    """Render and download a real multi-page ISO PDF 1.4 forensic evidence report."""
+    ctx = request.app.state.ctx
+    actor = principal.label or principal.role.value
+    report = build_structured_forensic_report(
+        ctx,
+        investigation_id=investigation_id,
+        session_id=session_id,
+        source_id=source_id,
+        actor_label=actor,
+    )
+    pdf_bytes = generate_forensic_report_pdf(report)
+    pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+
+    _persist_report_and_audit(
+        ctx,
+        report_id=report["report_id"],
+        investigation_id=report.get("investigation_id"),
+        session_id=report.get("session_id"),
+        source_id=report.get("source_id"),
+        filename=report["source_metadata"]["original_filename"],
+        fmt="pdf",
+        summary_classification=report["evidence_summary"]["code"],
+        report_sha256=pdf_sha256,
+        frame_count=int(report["source_metadata"]["frame_count"]),
+        checkpoint_count=int(report["checkpoint_summary"]["total_checkpoints"]),
+        actor=actor,
+        event_type="REPORT_EXPORTED",
+        summary_text=f"Exported PDF forensic report {report['report_id']} ({len(pdf_bytes):,} bytes).",
+    )
+
+    tag = report.get("investigation_id") or report.get("session_id") or "vault"
+    safe_tag = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(tag))
+    filename = f"sakshya-forensic-report-{safe_tag}-{report['report_id']}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Sakshya-Report-Id": report["report_id"],
+            "X-Sakshya-Report-Sha256": pdf_sha256,
+        },
+    )
+
+
+@router.get("/reports/history")
+async def list_reports_and_audit_history(
+    request: Request,
+    investigation_id: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
     _principal: AuthPrincipal = Depends(require_observer_or_host),
 ) -> dict[str, Any]:
-    """Generate a complete forensic verification report with evidence, checkpoints, incidents, and limitations."""
+    """Return persisted generated reports (PDF/JSON/bundles) and custody audit events."""
     ctx = request.app.state.ctx
-    records = ctx.db.get_all_records()
-    checkpoints = ctx.db.get_checkpoints()
-    pub_id = ctx.signer.get_public_identity()
-
-    verification = security_integration.run_verification(
-        records,
-        ctx.db.read_frame_bytes,
-        genesis_hash=GENESIS_HASH,
-        checkpoints=checkpoints,
-        public_key_pem=pub_id["public_key_pem"],
-        public_key_fingerprint=pub_id["public_key_fingerprint"],
-        expected_session_id=ctx.db.get_active_session_id() if records else None,
-        expected_sessions_by_device=ctx.db.get_device_sessions_map(),
-        stream_cut_detected=ctx.db.is_stream_cut_simulated(),
-        checkpoint_interval=CHECKPOINT_INTERVAL,
+    reports = ctx.db.list_report_history(investigation_id=investigation_id, limit=limit)
+    audit_events = ctx.db.list_evidence_audit_events(
+        investigation_id=investigation_id,
+        session_id=session_id,
+        limit=limit,
     )
     return {
-        "product": PRODUCT_NAME,
-        "team": TEAM_NAME,
-        "exported_at": utc_now_iso(),
-        "stream_status": ctx.capture.get_status_dict(),
-        "producer_public_identity": pub_id,
-        "verification_report": verification,
-        "signed_checkpoints": verification.get("checkpoint_results", checkpoints),
-        "incidents": ctx.db.list_incidents(limit=200),
-        "scope_and_limitations": [
-            "Cryptographic integrity proves frames were not altered after SAKSHYA sealing relative to the trusted producer public key.",
-            "Original vault frames are never overwritten by tamper simulations or derived crops.",
-            "SAKSHYA does not perform AI deepfake classification.",
-            "External HSM key storage and external RFC-3161/blockchain timestamp anchoring are future scope items.",
-        ],
+        "total_reports": len(reports),
+        "reports": reports,
+        "total_events": len(audit_events),
+        "audit_events": audit_events,
     }
+
+
+@router.get("/evidence/package")
+async def export_evidence_package(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+    investigation_id: Optional[str] = Query(default=None),
+    source_id: Optional[str] = Query(default=None),
+    include_frames: bool = Query(default=True),
+    include_original_media: bool = Query(default=False),
+    principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
+    """Export a portable, self-verifiable SAKSHYA-EVIDENCE-BUNDLE JSON package with file-hash manifest."""
+    ctx = request.app.state.ctx
+    inv = ctx.db.get_investigation(investigation_id) if investigation_id else None
+    target_session = (
+        session_id
+        or (inv.get("session_id") if inv else None)
+        or (inv.get("reference_id") if inv else None)
+    )
+    target_source = source_id or (inv.get("source_id") if inv else None)
+
+    all_records = ctx.db.get_all_records()
+    records = all_records
+    expected_by_dev: Optional[dict[str, str]] = None
+    parent_sess_id: Optional[str] = None
+    if target_source:
+        records = [r for r in records if r.get("source_id") == target_source]
+    elif target_session:
+        # Support either a direct device/upload session_id or a parent multi-device demo_* session_id
+        parent_devs = [
+            d for d in ctx.db.list_devices(run_cleanup=False)
+            if d.get("parent_session_id") == target_session and d.get("session_id")
+        ]
+        if parent_devs:
+            scoped_sessions = {str(d["session_id"]) for d in parent_devs}
+            expected_by_dev = {str(d["device_id"]): str(d["session_id"]) for d in parent_devs}
+            parent_sess_id = target_session
+            records = [r for r in records if r.get("session_id") in scoped_sessions or r.get("session_id") == target_session]
+        else:
+            records = [r for r in records if r.get("session_id") == target_session]
+
+    fids = {int(r["frame_id"]) for r in records}
+    rec_sessions = {str(r.get("session_id")) for r in records if r.get("session_id")}
+    all_checkpoints = ctx.db.get_checkpoints()
+    if target_source or target_session:
+        checkpoints = [
+            cp
+            for cp in all_checkpoints
+            if (target_session and cp.get("session_id") == target_session)
+            or (cp.get("session_id") in rec_sessions)
+            or int(cp.get("end_frame_id", -1)) in fids
+        ]
+    else:
+        checkpoints = all_checkpoints
+
+    all_incidents = ctx.db.list_incidents(limit=200)
+    if target_source or target_session:
+        scoped_incidents = [
+            inc
+            for inc in all_incidents
+            if (target_session and inc.get("session_id") == target_session)
+            or (inc.get("session_id") in rec_sessions)
+            or (target_source and inc.get("source_id") == target_source)
+            or (inc.get("frame_id") in fids)
+        ]
+    else:
+        scoped_incidents = all_incidents
+
+    upload_meta: Optional[dict[str, Any]] = None
+    if inv and inv.get("upload_id"):
+        upload_meta = ctx.db.get_uploaded_video(str(inv["upload_id"]))
+    elif target_session:
+        for v in ctx.db.list_uploaded_videos():
+            if v.get("session_id") == target_session:
+                upload_meta = v
+                break
+
+    original_media_payload: Optional[dict[str, Any]] = None
+    if include_original_media and upload_meta and upload_meta.get("file_path"):
+        media_path = Path(str(upload_meta["file_path"]))
+        if media_path.is_file():
+            raw_bytes = media_path.read_bytes()
+            if len(raw_bytes) > 50 * 1024 * 1024:
+                raise APIError(
+                    413,
+                    "ORIGINAL_MEDIA_TOO_LARGE",
+                    "Original video exceeds 50 MB inline JSON bundle limit; export metadata + frames instead.",
+                )
+            original_media_payload = {
+                "filename": upload_meta["filename"],
+                "file_sha256": upload_meta["file_sha256"],
+                "media_type": mimetypes.guess_type(str(media_path))[0] or "video/mp4",
+                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+
+    derived_list: list[dict[str, Any]] = []
+    for fid in sorted(fids)[:100]:
+        for crop in ctx.db.list_crops_for_frame(fid):
+            derived_list.append(
+                {
+                    "type": "derived_crop",
+                    "crop_id": crop.get("crop_id"),
+                    "frame_id": crop.get("frame_id"),
+                    "crop_hash": crop.get("crop_hash"),
+                }
+            )
+
+    pub_id = ctx.signer.get_public_identity()
+    resolved_session = target_session or (
+        records[0].get("session_id") if records else ctx.db.get_active_session_id()
+    )
+    bundle = build_evidence_package(
+        chain_records=records,
+        checkpoints=checkpoints,
+        public_identity=pub_id,
+        frame_bytes_loader=ctx.db.read_frame_bytes,
+        include_frames=include_frames,
+        investigation=inv,
+        incidents=scoped_incidents,
+        session_id=resolved_session,
+        parent_session_id=parent_sess_id,
+        expected_sessions_by_device=expected_by_dev,
+        checkpoint_interval=CHECKPOINT_INTERVAL,
+        original_source={
+            "filename": (inv.get("filename") if inv else None) or (upload_meta.get("filename") if upload_meta else None),
+            "file_sha256": (inv.get("file_fingerprint") if inv else None) or (upload_meta.get("file_sha256") if upload_meta else None),
+            "file_size_bytes": (inv.get("file_size_bytes") if inv else None) or (upload_meta.get("file_size_bytes") if upload_meta else None),
+            "immutable": True,
+        },
+        original_media=original_media_payload,
+        derived_artifacts=derived_list,
+    )
+
+    actor = principal.label or principal.role.value
+    pkg_id = bundle["manifest"]["package_id"]
+    _persist_report_and_audit(
+        ctx,
+        report_id=pkg_id,
+        investigation_id=bundle.get("investigation_id"),
+        session_id=resolved_session,
+        source_id=target_source,
+        filename=bundle["manifest"]["original_source"].get("filename") or "Evidence Bundle",
+        fmt="evidence_bundle",
+        summary_classification="EXPORTED",
+        report_sha256=bundle["manifest"]["manifest_digest"],
+        frame_count=bundle["record_count"],
+        checkpoint_count=bundle["checkpoint_count"],
+        actor=actor,
+        event_type="PACKAGE_EXPORTED",
+        summary_text=f"Exported SAKSHYA evidence package {pkg_id} (original_media_included={bundle['original_media_included']}).",
+    )
+    return bundle
+
+
+@router.post("/evidence/verify-package")
+async def verify_exported_evidence_package(
+    payload: dict[str, Any] = Body(...),
+    _principal: AuthPrincipal = Depends(require_host),
+) -> dict[str, Any]:
+    """Run independent offline cryptographic verification on an uploaded SAKSHYA evidence bundle."""
+    if not isinstance(payload, dict):
+        raise APIError(400, "INVALID_PAYLOAD", "Request body must be a JSON object.")
+    package = payload.get("package") if "package" in payload else payload
+    override_pem = payload.get("public_key_pem")
+    return verify_evidence_package(
+        package,
+        override_public_key_pem=str(override_pem) if override_pem else None,
+    )
 
 
 def _parse_iso_ms(ts: Optional[str]) -> Optional[float]:
@@ -367,6 +680,7 @@ async def list_replay_sessions(
                 "key": f"upload:{uid}",
                 "kind": "upload",
                 "label": f"Video: {vid['filename']}",
+                "investigation_id": vid.get("investigation_id"),
                 "source_id": f"src_{sess_id}",
                 "session_id": sess_id,
                 "upload_id": uid,
@@ -581,9 +895,36 @@ async def get_replay_index(
         if verification_report
         else (min(compromised_fids) if compromised_fids else None)
     )
+    frame_states = classify_frame_result_states(
+        page_records,
+        violations=(verification_report or {}).get("violations"),
+        checkpoints=scoped_checkpoints,
+        verified=bool(verify and verification_report is not None),
+    )
+    for item in hydrated_frames:
+        fs = frame_states.get(str(item["frame_id"]))
+        if fs:
+            item["result_state"] = fs["result_state"]
+            item["verification_reason"] = fs["reason"]
+    state_info = classify_verification_state(
+        verdict=(
+            "INTEGRITY_VERIFIED"
+            if (verification_report and verification_report.get("is_valid"))
+            else ("TAMPERING_DETECTED" if verification_report else None)
+        ),
+        violations=(verification_report or {}).get("violations"),
+        has_trusted_reference=bool(verify and verification_report is not None),
+        total_frames=total,
+    )
+    inv_match = (
+        ctx.db.get_investigation_by_upload(resolved_upload_id)
+        if resolved_upload_id
+        else (ctx.db.get_investigation_by_session(resolved_session_id) if resolved_session_id else None)
+    )
 
     return {
         "session": {
+            "investigation_id": inv_match.get("investigation_id") if inv_match else None,
             "source_id": resolved_source_id,
             "session_id": resolved_session_id,
             "upload_id": resolved_upload_id,
@@ -592,6 +933,7 @@ async def get_replay_index(
             "fps": eff_fps,
             "duration_sec": float(video_meta.get("duration_sec") or 0.0) if video_meta else None,
             "total_frames": total,
+            "verification_status": state_info["verification_status"],
             "tamper_active": bool(summary.get("tamper_active")),
             "active_tamper_count": tamper_tag,
         },
@@ -601,6 +943,8 @@ async def get_replay_index(
             "offset": offset,
             "has_more": (offset + len(hydrated_frames)) < total,
         },
+        "verification_status": state_info["verification_status"],
+        "failure_reason": state_info["reason"] if state_info["verification_status"] != "VERIFIED" else None,
         "first_failed_frame_id": first_failed_fid,
         "compromised_frame_ids": sorted(compromised_fids),
         "violations_by_frame": violations_by_frame,

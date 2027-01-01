@@ -398,8 +398,16 @@ export function CryptographicEvidenceInspector({
                 </span>
               </div>
               <div className="p-2.5 rounded-xl fs-surface-2">
-                <span className="text-[9px] fs-text-subtle block uppercase">Algorithm</span>
-                <span className="font-bold">{checkpoint.algorithm || 'Ed25519'}</span>
+                <span className="text-[9px] fs-text-subtle block uppercase">Algorithm / Key Ver</span>
+                <span className="font-bold">
+                  {checkpoint.algorithm || 'Ed25519'} · v{checkpoint.key_version || publicKeyInfo?.key_version || 1}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl fs-surface-2 truncate">
+                <span className="text-[9px] fs-text-subtle block uppercase">Key Identifier</span>
+                <span className="font-semibold">
+                  {checkpoint.key_id || publicKeyInfo?.key_id || '--'}
+                </span>
               </div>
               <div className="p-2.5 rounded-xl fs-surface-2 truncate">
                 <span className="text-[9px] fs-text-subtle block uppercase">Timestamp (UTC)</span>

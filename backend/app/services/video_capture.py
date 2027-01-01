@@ -228,12 +228,25 @@ class VideoCaptureManager:
                     code="INVALID_SOURCE",
                     message="file_path is required when source is 'file'.",
                 )
-            if not Path(file_path).is_file():
+            if "\x00" in file_path or ".." in Path(file_path).parts:
+                raise APIError(
+                    status_code=400,
+                    code="INVALID_SOURCE_PATH",
+                    message="file_path contains disallowed path traversal segments.",
+                )
+            resolved_file = Path(file_path)
+            if resolved_file.suffix.lower() not in {".mp4", ".mov", ".avi", ".mkv", ".webm"}:
+                raise APIError(
+                    status_code=400,
+                    code="UNSUPPORTED_VIDEO_FORMAT",
+                    message=f"Unsupported stream video extension '{resolved_file.suffix.lower()}'.",
+                )
+            if not resolved_file.is_file():
                 raise APIError(
                     status_code=400,
                     code="INVALID_SOURCE",
-                    message=f"Video file not found: {file_path}",
-                    details={"file_path": file_path},
+                    message=f"Video file not found: {resolved_file.name}",
+                    details={"filename": resolved_file.name},
                 )
 
         with self._lock:

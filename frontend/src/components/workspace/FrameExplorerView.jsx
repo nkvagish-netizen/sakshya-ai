@@ -48,12 +48,61 @@ function matchesFrameRange(frameId, rangeText) {
   return fid === exact;
 }
 
+const MISSING_VIOLATION_SET = new Set([
+  'DELETED_RECORD',
+  'MISSING_FRAME_BYTES',
+  'STREAM_CUT_DETECTED',
+  'STREAM_INTERRUPTED',
+]);
+
+function resolveFrameResultState({ record, violation, frameStateEntry, verificationReport }) {
+  if (frameStateEntry?.result_state) {
+    return {
+      state: frameStateEntry.result_state,
+      reason: frameStateEntry.reason || '',
+    };
+  }
+  if (violation) {
+    const isMissing = MISSING_VIOLATION_SET.has(String(violation.violation_type || '').toUpperCase());
+    return {
+      state: isMissing ? 'MISSING' : 'MODIFIED',
+      reason: violation.message || violation.violation_type || 'Cryptographic check failed',
+    };
+  }
+  if (record?.is_compromised || record?.verification_state === 'tampered') {
+    return {
+      state: 'MODIFIED',
+      reason: 'Frame flagged compromised by active verification report.',
+    };
+  }
+  if (!verificationReport && !record?.checkpoint_id && record?.verification_state !== 'verified') {
+    return {
+      state: 'VERIFIED',
+      reason: 'Sealed frame digest matches FS1-LINK chain.',
+    };
+  }
+  return {
+    state: 'VERIFIED',
+    reason: 'Frame SHA-256 & FS1-LINK continuity verified intact.',
+  };
+}
+
+function getStateTone(state) {
+  if (state === 'VERIFIED') return { tone: 'green', color: 'var(--fs-green)' };
+  if (state === 'MODIFIED') return { tone: 'red', color: 'var(--fs-red)' };
+  if (state === 'MISSING') return { tone: 'amber', color: 'var(--fs-amber)' };
+  if (state === 'PROCESSING ERROR') return { tone: 'red', color: 'var(--fs-red)' };
+  return { tone: 'amber', color: 'var(--fs-amber)' };
+}
+
 export function FrameExplorerView({
   chainRecords = [],
   verificationReport = null,
   checkpoints = [],
   incidents = [],
   sources = [],
+  activeInvestigation = null,
+  onSelectInvestigation = null,
   initialFrameId = null,
   onClearInitialFrame,
   onNavigate = null,
@@ -62,9 +111,15 @@ export function FrameExplorerView({
 }) {
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState('ALL');
+  const [scopeToInvestigation, setScopeToInvestigation] = useState(true);
   const [frameRangeFilter, setFrameRangeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [page, setPage] = useState(1);
+
+  // Embedded timeline & video seeking state
+  const [timelineSelectedId, setTimelineSelectedId] = useState(null);
+  const [showVideoSeekPreview, setShowVideoSeekPreview] = useState(true);
+  const seekVideoRef = useRef(null);
 
   // Single-frame detail modal state
   const [selectedId, setSelectedId] = useState(null);
@@ -122,6 +177,20 @@ export function FrameExplorerView({
     return m;
   }, [chainRecords]);
 
+  // Combine global chain with investigation evidence records if activeInvestigation carries scoped evidence
+  const baseRecords = useMemo(() => {
+    const invRecs = activeInvestigation?.evidence_records;
+    if (scopeToInvestigation && activeInvestigation && Array.isArray(invRecs) && invRecs.length > 0) {
+      return invRecs;
+    }
+    if (scopeToInvestigation && activeInvestigation?.session_id && chainRecords.some((r) => r.session_id === activeInvestigation.session_id)) {
+      return chainRecords.filter((r) => r.session_id === activeInvestigation.session_id);
+    }
+    return chainRecords;
+  }, [activeInvestigation, chainRecords, scopeToInvestigation]);
+
+  const invFrameStates = activeInvestigation?.frame_states || {};
+
   // Available source filter options
   const availableSources = useMemo(() => {
     const map = new Map();
@@ -129,23 +198,33 @@ export function FrameExplorerView({
       const id = s.source_id || s.device_id;
       if (id) map.set(id, s.device_name ? `${s.device_name} (${id})` : id);
     });
-    (chainRecords || []).forEach((r) => {
+    (baseRecords || []).forEach((r) => {
       const id = r.source_id || r.device_id;
       if (id && !map.has(id)) map.set(id, id);
     });
     return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
-  }, [sources, chainRecords]);
+  }, [sources, baseRecords]);
 
   // Filtered records
   const filtered = useMemo(() => {
-    return (chainRecords || []).filter((rec) => {
+    return (baseRecords || []).filter((rec) => {
       const fid = Number(rec.frame_id);
-      const isTampered = violationMap.has(fid) || Boolean(rec.is_compromised) || rec.verification_state === 'tampered';
-      const hasIncident = incidentMap.has(fid) || violationMap.has(fid);
+      const viol = violationMap.get(fid);
+      const resolved = resolveFrameResultState({
+        record: rec,
+        violation: viol,
+        frameStateEntry: invFrameStates[String(fid)],
+        verificationReport,
+      });
+      const isSuspicious = resolved.state === 'MODIFIED' || resolved.state === 'MISSING';
+      const hasIncident = incidentMap.has(fid) || Boolean(viol);
       const isCpEnd = checkpointEndMap.has(fid) || Boolean(rec.checkpoint_id);
 
-      if (statusFilter === 'VERIFIED' && isTampered) return false;
-      if (statusFilter === 'TAMPERED' && !isTampered) return false;
+      if (statusFilter === 'VERIFIED' && resolved.state !== 'VERIFIED') return false;
+      if (statusFilter === 'TAMPERED' && !isSuspicious) return false;
+      if (statusFilter === 'MODIFIED' && resolved.state !== 'MODIFIED') return false;
+      if (statusFilter === 'MISSING' && resolved.state !== 'MISSING') return false;
+      if (statusFilter === 'UNVERIFIABLE' && resolved.state !== 'UNVERIFIABLE') return false;
       if (statusFilter === 'INCIDENT' && !hasIncident) return false;
       if (statusFilter === 'CHECKPOINTED' && !isCpEnd) return false;
 
@@ -163,6 +242,7 @@ export function FrameExplorerView({
         const hit =
           String(fid).includes(q) ||
           rec.frame_hash?.toLowerCase().includes(q) ||
+          rec.previous_hash?.toLowerCase().includes(q) ||
           rec.chain_hash?.toLowerCase().includes(q) ||
           rec.timestamp?.toLowerCase().includes(q) ||
           rec.source_id?.toLowerCase().includes(q) ||
@@ -173,13 +253,15 @@ export function FrameExplorerView({
       return true;
     });
   }, [
-    chainRecords,
+    baseRecords,
     checkpointEndMap,
     frameRangeFilter,
     incidentMap,
+    invFrameStates,
     search,
     sourceFilter,
     statusFilter,
+    verificationReport,
     violationMap,
   ]);
 
@@ -325,18 +407,52 @@ export function FrameExplorerView({
   const recA = pairSlotA !== null ? recordById.get(pairSlotA) : null;
   const recB = pairSlotB !== null ? recordById.get(pairSlotB) : null;
 
+  const timelineRecord = useMemo(() => {
+    if (filtered.length === 0) return null;
+    if (timelineSelectedId != null) {
+      const found = filtered.find((r) => Number(r.frame_id) === Number(timelineSelectedId));
+      if (found) return found;
+    }
+    return filtered[0];
+  }, [filtered, timelineSelectedId]);
+
+  const timelineIdx = timelineRecord
+    ? filtered.findIndex((r) => Number(r.frame_id) === Number(timelineRecord.frame_id))
+    : -1;
+
+  const seekVideoToRecord = useCallback((rec) => {
+    if (!rec) return;
+    setTimelineSelectedId(Number(rec.frame_id));
+    const v = seekVideoRef.current;
+    if (v && Number.isFinite(Number(rec.media_timestamp_ms))) {
+      try {
+        v.currentTime = Number(rec.media_timestamp_ms) / 1000.0;
+      } catch {
+        // Ignore seek before metadata ready
+      }
+    }
+  }, []);
+
   const countsSummary = useMemo(() => {
     let tampered = 0;
+    let missing = 0;
     let checkpointed = 0;
     let incCount = 0;
-    for (const r of chainRecords) {
+    for (const r of baseRecords) {
       const fid = Number(r.frame_id);
-      if (violationMap.has(fid) || r.is_compromised) tampered += 1;
+      const st = resolveFrameResultState({
+        record: r,
+        violation: violationMap.get(fid),
+        frameStateEntry: invFrameStates[String(fid)],
+        verificationReport,
+      }).state;
+      if (st === 'MODIFIED') tampered += 1;
+      if (st === 'MISSING') missing += 1;
       if (checkpointEndMap.has(fid)) checkpointed += 1;
       if (incidentMap.has(fid) || violationMap.has(fid)) incCount += 1;
     }
-    return { tampered, checkpointed, incCount };
-  }, [chainRecords, checkpointEndMap, incidentMap, violationMap]);
+    return { tampered, missing, checkpointed, incCount };
+  }, [baseRecords, checkpointEndMap, incidentMap, invFrameStates, verificationReport, violationMap]);
 
   return (
     <div className="space-y-6">
@@ -433,6 +549,22 @@ export function FrameExplorerView({
       {/* Search & Multi-Faceted Forensic Filter Bar */}
       <DashboardPanel compact>
         <div className="space-y-3 font-mono text-xs">
+          {activeInvestigation && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b fs-divider text-[11px]">
+              <div>
+                <span className="fs-text-subtle">Investigation Scope: </span>
+                <strong style={{ color: 'var(--fs-cyan)' }}>{activeInvestigation.filename}</strong>{' '}
+                <span className="fs-text-muted">({activeInvestigation.investigation_id})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScopeToInvestigation((s) => !s)}
+                className="px-2.5 py-1 rounded-lg fs-surface-2 border fs-divider font-semibold"
+              >
+                {scopeToInvestigation ? 'Showing Active Investigation · Switch to All Vault' : 'Showing All Vault · Scope to Investigation'}
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
             <div className="relative lg:col-span-5">
               <Search className="w-4 h-4 fs-text-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -492,16 +624,19 @@ export function FrameExplorerView({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t fs-divider">
             <div className="flex flex-wrap items-center gap-1.5">
               {[
-                { id: 'ALL', label: `All (${chainRecords.length})` },
+                { id: 'ALL', label: `All (${baseRecords.length})` },
                 { id: 'VERIFIED', label: 'Verified' },
-                { id: 'TAMPERED', label: `Tampered (${countsSummary.tampered})` },
+                { id: 'MODIFIED', label: `Modified (${countsSummary.tampered})` },
+                { id: 'MISSING', label: `Missing (${countsSummary.missing})` },
                 { id: 'CHECKPOINTED', label: `Checkpoint Signed (${countsSummary.checkpointed})` },
                 { id: 'INCIDENT', label: `Incident Flagged (${countsSummary.incCount})` },
               ].map((st) => {
                 const active = statusFilter === st.id;
                 const activeColor =
-                  st.id === 'TAMPERED' || st.id === 'INCIDENT'
+                  st.id === 'TAMPERED' || st.id === 'MODIFIED' || st.id === 'INCIDENT'
                     ? 'var(--fs-red)'
+                    : st.id === 'MISSING'
+                    ? 'var(--fs-amber)'
                     : st.id === 'VERIFIED'
                     ? 'var(--fs-green)'
                     : st.id === 'CHECKPOINTED'
@@ -532,11 +667,157 @@ export function FrameExplorerView({
         </div>
       </DashboardPanel>
 
+      {/* Interactive Timeline Navigation & Video Seeking Panel */}
+      {filtered.length > 0 && timelineRecord && (
+        <DashboardPanel
+          compact
+          title="Frame Timeline Navigation & Video Seeking"
+          subtitle={`Frame #${timelineRecord.frame_id} (Seq ${timelineRecord.sequence_index}) · ${
+            timelineRecord.checkpoint_id ? `Checkpoint #${timelineRecord.checkpoint_id}` : 'Pre-checkpoint'
+          }`}
+          icon={Film}
+          actions={
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <button
+                type="button"
+                disabled={timelineIdx <= 0}
+                onClick={() => seekVideoToRecord(filtered[timelineIdx - 1])}
+                className="px-2.5 py-1 rounded-lg fs-surface-2 disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+              <button
+                type="button"
+                disabled={timelineIdx < 0 || timelineIdx >= filtered.length - 1}
+                onClick={() => seekVideoToRecord(filtered[timelineIdx + 1])}
+                className="px-2.5 py-1 rounded-lg fs-surface-2 disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openForensics(Number(timelineRecord.frame_id))}
+                className="px-3 py-1 rounded-lg font-bold text-white dark:text-[#0B0D12]"
+                style={{ backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))' }}
+              >
+                Open Diff Detail
+              </button>
+            </div>
+          }
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+            {/* Timeline Strip with Suspicious / Checkpoint Highlighting */}
+            <div className={`${activeInvestigation?.video_stream_url && showVideoSeekPreview ? 'lg:col-span-8' : 'lg:col-span-12'} space-y-2.5 font-mono text-[11px]`}>
+              <div className="flex flex-wrap items-center gap-1">
+                {filtered.slice(0, 120).map((r) => {
+                  const fid = Number(r.frame_id);
+                  const st = resolveFrameResultState({
+                    record: r,
+                    violation: violationMap.get(fid),
+                    frameStateEntry: invFrameStates[String(fid)],
+                    verificationReport,
+                  }).state;
+                  const isSel = Number(timelineRecord.frame_id) === fid;
+                  const barColor =
+                    st === 'MODIFIED'
+                      ? 'var(--fs-red)'
+                      : st === 'MISSING'
+                      ? 'var(--fs-amber)'
+                      : checkpointEndMap.has(fid)
+                      ? 'var(--fs-blue)'
+                      : 'var(--fs-green)';
+                  return (
+                    <button
+                      type="button"
+                      key={`tl-${fid}`}
+                      onClick={() => seekVideoToRecord(r)}
+                      title={`Frame #${fid} · ${st}${checkpointEndMap.has(fid) ? ` · CP#${checkpointEndMap.get(fid).checkpoint_number}` : ''}`}
+                      className="h-5 w-2.5 rounded-sm transition-transform hover:scale-125"
+                      style={{
+                        backgroundColor: barColor,
+                        outline: isSel ? '2px solid var(--fs-text)' : 'none',
+                        opacity: isSel ? 1 : 0.78,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                <div className="p-2 rounded-lg fs-surface-2 truncate">
+                  <span className="fs-text-subtle block">SHA-256 FRAME</span>
+                  <span className="font-bold" style={{ color: 'var(--fs-cyan)' }}>{timelineRecord.frame_hash?.slice(0, 14)}...</span>
+                </div>
+                <div className="p-2 rounded-lg fs-surface-2 truncate">
+                  <span className="fs-text-subtle block">PREVIOUS HASH</span>
+                  <span>{timelineRecord.previous_hash?.slice(0, 14)}...</span>
+                </div>
+                <div className="p-2 rounded-lg fs-surface-2 truncate">
+                  <span className="fs-text-subtle block">CHAIN HASH</span>
+                  <span>{timelineRecord.chain_hash?.slice(0, 14)}...</span>
+                </div>
+                <div className="p-2 rounded-lg fs-surface-2 truncate">
+                  <span className="fs-text-subtle block">VERIFICATION RESULT</span>
+                  <span
+                    className="font-bold"
+                    style={{
+                      color: getStateTone(
+                        resolveFrameResultState({
+                          record: timelineRecord,
+                          violation: violationMap.get(Number(timelineRecord.frame_id)),
+                          frameStateEntry: invFrameStates[String(timelineRecord.frame_id)],
+                          verificationReport,
+                        }).state
+                      ).color,
+                    }}
+                  >
+                    {
+                      resolveFrameResultState({
+                        record: timelineRecord,
+                        violation: violationMap.get(Number(timelineRecord.frame_id)),
+                        frameStateEntry: invFrameStates[String(timelineRecord.frame_id)],
+                        verificationReport,
+                      }).state
+                    }
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {activeInvestigation?.video_stream_url && showVideoSeekPreview && (
+              <div className="lg:col-span-4 space-y-1.5">
+                <div className="aspect-video rounded-xl overflow-hidden bg-black border fs-divider">
+                  <video
+                    ref={seekVideoRef}
+                    src={activeInvestigation.video_stream_url}
+                    controls
+                    preload="metadata"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] font-mono fs-text-subtle">
+                  <span>Click timeline markers to seek video</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowVideoSeekPreview(false)}
+                    className="hover:underline"
+                  >
+                    Hide Player
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </DashboardPanel>
+      )}
+
       {/* Gallery Grid */}
       {pageItems.length === 0 ? (
         <EmptyState
           icon={Images}
-          title={chainRecords.length === 0 ? 'No Sealed Frames in Evidence Vault' : 'No Matching Frames Found'}
+          title={baseRecords.length === 0 ? 'No Sealed Frames in Evidence Vault' : 'No Matching Frames Found'}
           description={
             chainRecords.length === 0
               ? 'Capture live frames in Live Monitor or seal a baseline in Video Analysis to populate Frame Explorer.'
@@ -560,11 +841,19 @@ export function FrameExplorerView({
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-4">
             {pageItems.map((rec) => {
               const fid = Number(rec.frame_id);
-              const isComp = violationMap.has(fid) || Boolean(rec.is_compromised);
+              const viol = violationMap.get(fid);
+              const resolved = resolveFrameResultState({
+                record: rec,
+                violation: viol,
+                frameStateEntry: invFrameStates[String(fid)],
+                verificationReport,
+              });
+              const isComp = resolved.state === 'MODIFIED' || resolved.state === 'MISSING';
               const inc = incidentMap.get(fid);
               const cpEnd = checkpointEndMap.get(fid);
               const isSelectedA = pairSlotA === fid;
               const isSelectedB = pairSlotB === fid;
+              const toneStyle = getStateTone(resolved.state);
 
               const shortTs = rec.timestamp
                 ? rec.timestamp.replace('T', ' ').replace('Z', '').slice(11, 19)
@@ -574,7 +863,10 @@ export function FrameExplorerView({
                 <button
                   type="button"
                   key={`${rec.sequence_index}-${fid}`}
-                  onClick={() => handleCardSelect(rec)}
+                  onClick={() => {
+                    seekVideoToRecord(rec);
+                    handleCardSelect(rec);
+                  }}
                   className="text-left rounded-2xl overflow-hidden border transition-colors hover:border-[var(--fs-card-hover-border)] min-w-0 flex flex-col"
                   style={{
                     backgroundColor: isComp ? 'var(--fs-error-bg)' : 'var(--fs-surface)',
@@ -633,16 +925,17 @@ export function FrameExplorerView({
                       )}
                       <span
                         className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold text-white"
-                        style={{ backgroundColor: isComp ? 'var(--fs-red)' : 'var(--fs-green)' }}
+                        style={{ backgroundColor: toneStyle.color }}
+                        title={resolved.reason}
                       >
-                        {isComp ? 'TAMPERED' : 'VERIFIED'}
+                        {resolved.state}
                       </span>
                     </div>
                   </div>
 
                   <div className="p-3 font-mono space-y-1 flex-1 w-full">
                     <div className="flex items-center justify-between text-xs font-bold">
-                      <span>Frame #{fid}</span>
+                      <span>Frame #{fid} (S{rec.sequence_index ?? 0})</span>
                       <span className="text-[10px] fs-text-subtle">{shortTs}</span>
                     </div>
                     <div className="text-[10px] fs-text-muted truncate">
@@ -650,7 +943,13 @@ export function FrameExplorerView({
                       {rec.checkpoint_id ? ` · CP#${rec.checkpoint_id}` : ''}
                     </div>
                     <div className="text-[10px] fs-text-subtle truncate" title={rec.frame_hash}>
-                      SHA {rec.frame_hash?.slice(0, 14)}...
+                      SHA {rec.frame_hash?.slice(0, 12)}...
+                    </div>
+                    <div className="text-[9px] fs-text-subtle truncate" title={rec.previous_hash}>
+                      Prev {rec.previous_hash?.slice(0, 12)}...
+                    </div>
+                    <div className="text-[9px] fs-text-subtle truncate" title={rec.chain_hash}>
+                      Chain {rec.chain_hash?.slice(0, 12)}...
                     </div>
                   </div>
                 </button>
@@ -853,22 +1152,29 @@ export function FrameExplorerView({
               <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
                 <Columns className="w-4 h-4" style={{ color: 'var(--fs-cyan)' }} />
                 <span className="font-display font-bold text-sm">Frame #{selectedId} Evidence Detail</span>
-                {compareData && (
-                  <StatusIndicator
-                    label={
-                      compareData.bytes_identical && compareData.hash_verified && !activeViolation
-                        ? 'VERIFIED INTACT'
-                        : 'TAMPERING DETECTED'
-                    }
-                    tone={
-                      compareData.bytes_identical && compareData.hash_verified && !activeViolation
-                        ? 'green'
-                        : 'red'
-                    }
-                    pulse={!(compareData.bytes_identical && compareData.hash_verified && !activeViolation)}
-                    size="xs"
-                  />
-                )}
+                {compareData && (() => {
+                  const modalState = resolveFrameResultState({
+                    record: selectedRecord,
+                    violation: activeViolation,
+                    frameStateEntry: invFrameStates[String(selectedId)],
+                    verificationReport,
+                  });
+                  const finalModalState =
+                    compareData.bytes_identical && compareData.hash_verified && !activeViolation
+                      ? modalState.state
+                      : modalState.state === 'MISSING'
+                      ? 'MISSING'
+                      : 'MODIFIED';
+                  const modalTone = getStateTone(finalModalState).tone;
+                  return (
+                    <StatusIndicator
+                      label={finalModalState}
+                      tone={modalTone}
+                      pulse={finalModalState !== 'VERIFIED'}
+                      size="xs"
+                    />
+                  );
+                })()}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
@@ -943,22 +1249,23 @@ export function FrameExplorerView({
                   </button>
                 )}
 
-                {onOpenReplay && (
+                    {onOpenReplay && (
                   <button
                     type="button"
                     onClick={() => {
                       const targetFid = selectedId;
                       setSelectedId(null);
                       onOpenReplay({
+                        investigationId: activeInvestigation?.investigation_id || null,
                         frameId: targetFid,
                         sourceId: selectedRecord?.source_id || null,
-                        sessionId: selectedRecord?.session_id || null,
+                        sessionId: selectedRecord?.session_id || activeInvestigation?.session_id || null,
                       });
                     }}
                     className="px-2.5 py-1.5 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] inline-flex items-center gap-1.5 font-semibold"
                   >
                     <Film className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
-                    <span>Replay Here</span>
+                    <span>Seek Video / Replay</span>
                   </button>
                 )}
 

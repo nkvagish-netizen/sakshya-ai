@@ -61,9 +61,11 @@ class IntegrityDatabase:
         *,
         signer: Optional[Any] = None,
         checkpoint_interval: int = CHECKPOINT_INTERVAL,
+        telemetry: Optional[Any] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self._signer = signer
+        self._telemetry = telemetry
         self.checkpoint_interval = max(1, int(checkpoint_interval))
         self._lock = threading.RLock()
         self._init_db()
@@ -71,6 +73,10 @@ class IntegrityDatabase:
     def set_signer(self, signer: Any) -> None:
         with self._lock:
             self._signer = signer
+
+    def set_telemetry(self, telemetry: Any) -> None:
+        with self._lock:
+            self._telemetry = telemetry
 
     @property
     def signer(self) -> Optional[Any]:
@@ -90,8 +96,16 @@ class IntegrityDatabase:
             conn.execute("PRAGMA foreign_keys=OFF;")
             yield conn
             conn.commit()
-        except Exception:
+        except Exception as exc:
             conn.rollback()
+            if self._telemetry is not None:
+                self._telemetry.record_event(
+                    category="database",
+                    code="DATABASE_ERROR",
+                    message=f"SQLite transaction error on '{self.db_path.name}': {exc}",
+                    severity="ERROR",
+                    counter="database_errors",
+                )
             raise
         finally:
             conn.close()
@@ -180,6 +194,8 @@ class IntegrityDatabase:
                         end_frame_id INTEGER NOT NULL,
                         chain_head TEXT NOT NULL,
                         algorithm TEXT NOT NULL DEFAULT 'Ed25519',
+                        key_id TEXT,
+                        key_version INTEGER NOT NULL DEFAULT 1,
                         public_key_fingerprint TEXT NOT NULL,
                         signature_hex TEXT NOT NULL,
                         created_at TEXT NOT NULL
@@ -213,9 +229,25 @@ class IntegrityDatabase:
                         end_frame_id INTEGER NOT NULL,
                         chain_head TEXT NOT NULL,
                         algorithm TEXT NOT NULL DEFAULT 'Ed25519',
+                        key_id TEXT,
+                        key_version INTEGER NOT NULL DEFAULT 1,
                         public_key_fingerprint TEXT NOT NULL,
                         signature_hex TEXT NOT NULL,
                         created_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS checkpoint_verification_history (
+                        verification_id TEXT PRIMARY KEY,
+                        verified_at TEXT NOT NULL,
+                        session_id TEXT,
+                        total_checkpoints INTEGER NOT NULL DEFAULT 0,
+                        all_signatures_valid INTEGER NOT NULL DEFAULT 1,
+                        all_heads_consistent INTEGER NOT NULL DEFAULT 1,
+                        key_id TEXT,
+                        key_version INTEGER NOT NULL DEFAULT 1,
+                        public_key_fingerprint TEXT,
+                        summary TEXT NOT NULL DEFAULT '',
+                        results_json TEXT NOT NULL DEFAULT '[]'
                     );
 
                     CREATE TABLE IF NOT EXISTS incidents (
@@ -258,8 +290,42 @@ class IntegrityDatabase:
                         height INTEGER NOT NULL,
                         file_sha256 TEXT NOT NULL,
                         uploaded_at TEXT NOT NULL,
-                        session_id TEXT
+                        session_id TEXT,
+                        investigation_id TEXT
                     );
+
+                    CREATE TABLE IF NOT EXISTS investigations (
+                        investigation_id TEXT PRIMARY KEY,
+                        upload_id TEXT,
+                        session_id TEXT,
+                        source_id TEXT,
+                        reference_id TEXT,
+                        latest_job_id TEXT,
+                        filename TEXT NOT NULL,
+                        file_fingerprint TEXT,
+                        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                        media_metadata_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        processing_status TEXT NOT NULL DEFAULT 'UPLOADED',
+                        current_stage TEXT NOT NULL DEFAULT 'file_validation',
+                        pipeline_stages_json TEXT NOT NULL DEFAULT '[]',
+                        progress_percent REAL NOT NULL DEFAULT 0.0,
+                        frame_count INTEGER NOT NULL DEFAULT 0,
+                        verified_frames INTEGER NOT NULL DEFAULT 0,
+                        affected_frames INTEGER NOT NULL DEFAULT 0,
+                        verification_status TEXT NOT NULL DEFAULT 'UNVERIFIABLE',
+                        verdict TEXT,
+                        failure_reason TEXT,
+                        mode TEXT,
+                        checkpoints_json TEXT NOT NULL DEFAULT '[]',
+                        evidence_summary_json TEXT NOT NULL DEFAULT '{}'
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_investigations_upload
+                        ON investigations(upload_id);
+                    CREATE INDEX IF NOT EXISTS idx_investigations_session
+                        ON investigations(session_id);
 
                     CREATE TABLE IF NOT EXISTS system_state (
                         key TEXT PRIMARY KEY,
@@ -358,6 +424,46 @@ class IntegrityDatabase:
                         created_at TEXT NOT NULL,
                         used_at TEXT
                     );
+
+                    CREATE TABLE IF NOT EXISTS live_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        label TEXT NOT NULL DEFAULT 'Four-Device Live Demonstration',
+                        status TEXT NOT NULL DEFAULT 'active',
+                        investigation_id TEXT,
+                        created_at TEXT NOT NULL,
+                        ended_at TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS report_history (
+                        report_id TEXT PRIMARY KEY,
+                        investigation_id TEXT,
+                        session_id TEXT,
+                        source_id TEXT,
+                        filename TEXT NOT NULL DEFAULT 'Unknown Source',
+                        format TEXT NOT NULL,
+                        summary_classification TEXT NOT NULL,
+                        report_sha256 TEXT NOT NULL,
+                        frame_count INTEGER NOT NULL DEFAULT 0,
+                        checkpoint_count INTEGER NOT NULL DEFAULT 0,
+                        created_by TEXT NOT NULL DEFAULT 'host',
+                        created_at TEXT NOT NULL,
+                        summary_json TEXT NOT NULL DEFAULT '{}'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS evidence_audit_events (
+                        event_id TEXT PRIMARY KEY,
+                        investigation_id TEXT,
+                        session_id TEXT,
+                        report_id TEXT,
+                        event_type TEXT NOT NULL,
+                        actor TEXT NOT NULL DEFAULT 'system',
+                        summary TEXT NOT NULL,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_audit_inv_sess
+                        ON evidence_audit_events(investigation_id, session_id);
                     """
                 )
                 # Forward-migrate any older database schema cleanly
@@ -378,6 +484,8 @@ class IntegrityDatabase:
                 for col, col_def in (
                     ("source_id", "TEXT"),
                     ("channel_id", "TEXT"),
+                    ("parent_session_id", "TEXT"),
+                    ("investigation_id", "TEXT"),
                     ("reconnect_token", "TEXT"),
                     ("reconnect_token_hash", "TEXT"),
                     ("session_expires_at", "TEXT"),
@@ -388,6 +496,9 @@ class IntegrityDatabase:
                     self._ensure_column(conn, "devices", col, col_def)
                 for col, col_def in (
                     ("source_id", "TEXT"),
+                    ("device_type", "TEXT NOT NULL DEFAULT 'mobile_camera'"),
+                    ("parent_session_id", "TEXT"),
+                    ("investigation_id", "TEXT"),
                     ("session_id", "TEXT"),
                     ("reconnect_token", "TEXT"),
                     ("reconnect_token_hash", "TEXT"),
@@ -395,6 +506,11 @@ class IntegrityDatabase:
                     ("paired_at", "TEXT"),
                 ):
                     self._ensure_column(conn, "pairing_sessions", col, col_def)
+                self._ensure_column(conn, "uploaded_videos", "investigation_id", "TEXT")
+                self._ensure_column(conn, "verification_history", "investigation_id", "TEXT")
+                for tbl in ("signed_checkpoints", "sim_signed_checkpoints"):
+                    self._ensure_column(conn, tbl, "key_id", "TEXT")
+                    self._ensure_column(conn, tbl, "key_version", "INTEGER NOT NULL DEFAULT 1")
                 self._ensure_default_devices(conn)
                 self._ensure_default_state(conn)
 
@@ -450,6 +566,17 @@ class IntegrityDatabase:
                 "INSERT OR IGNORE INTO system_state (key, value) VALUES (?, ?)",
                 (key, value),
             )
+        demo_id = self._get_state_value(conn, "demo_session_id", defaults["demo_session_id"])
+        demo_label = self._get_state_value(conn, "demo_session_label", defaults["demo_session_label"])
+        demo_status = self._get_state_value(conn, "demo_session_status", "active")
+        demo_created = self._get_state_value(conn, "demo_session_created_at", defaults["demo_session_created_at"])
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO live_sessions (session_id, label, status, investigation_id, created_at, ended_at)
+            VALUES (?, ?, ?, NULL, ?, NULL)
+            """,
+            (demo_id, demo_label, demo_status, demo_created),
+        )
 
         current_status = self._get_state_value(conn, "integrity_status", default_status)
         if count == 0 and current_status != IntegrityStatus.EMPTY.value:
@@ -555,6 +682,9 @@ class IntegrityDatabase:
             "device_type": row["device_type"],
             "status": row["status"],
             "session_id": row["session_id"],
+            "parent_session_id": row["parent_session_id"] if "parent_session_id" in keys else None,
+            "investigation_id": row["investigation_id"] if "investigation_id" in keys else None,
+            "origin_assurance": "LIVE_CAPTURE_SESSION_BOUND",
             "fps": float(row["fps"]),
             "frame_count": int(row["frame_count"]),
             "last_heartbeat": row["last_heartbeat"],
@@ -607,7 +737,8 @@ class IntegrityDatabase:
             rows = conn.execute(
                 """
                 SELECT device_id, session_id FROM devices
-                WHERE device_type = 'mobile_camera' AND session_id IS NOT NULL AND session_id != ''
+                WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera')
+                  AND session_id IS NOT NULL AND session_id != ''
                 """
             ).fetchall()
             for r in rows:
@@ -652,28 +783,44 @@ class IntegrityDatabase:
         device_id: str,
         fps: float = 0.0,
         frame_count: Optional[int] = None,
+        latency_ms: Optional[float] = None,
     ) -> bool:
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM devices WHERE device_id = ? AND status NOT IN ('disconnected', 'expired')",
+                (device_id,),
+            ).fetchone()
+            if not row:
+                return False
+            meta_json = row["metadata_json"] or "{}"
+            if latency_ms is not None:
+                try:
+                    meta = json.loads(meta_json)
+                except Exception:
+                    meta = {}
+                meta["latency_ms"] = round(float(latency_ms), 2)
+                meta_json = json.dumps(meta)
+
             if frame_count is not None:
                 cur = conn.execute(
                     """
                     UPDATE devices
-                    SET last_heartbeat = ?, fps = ?, frame_count = ?,
+                    SET last_heartbeat = ?, fps = ?, frame_count = ?, metadata_json = ?,
                         status = CASE WHEN status = 'reconnecting' THEN 'streaming' ELSE status END
                     WHERE device_id = ? AND status NOT IN ('disconnected', 'expired')
                     """,
-                    (now, fps, frame_count, device_id),
+                    (now, fps, frame_count, meta_json, device_id),
                 )
             else:
                 cur = conn.execute(
                     """
                     UPDATE devices
-                    SET last_heartbeat = ?, fps = ?,
+                    SET last_heartbeat = ?, fps = ?, metadata_json = ?,
                         status = CASE WHEN status = 'reconnecting' THEN 'streaming' ELSE status END
                     WHERE device_id = ? AND status NOT IN ('disconnected', 'expired')
                     """,
-                    (now, fps, device_id),
+                    (now, fps, meta_json, device_id),
                 )
             return cur.rowcount > 0
 
@@ -737,36 +884,80 @@ class IntegrityDatabase:
             )
             return cur.rowcount > 0
 
+    def count_active_remote_cameras(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM devices
+                WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera')
+                  AND status NOT IN ('disconnected', 'expired')
+                """
+            ).fetchone()
+            return int(row[0] or 0)
+
     def create_pairing_session(
         self,
         device_name: str = "Mobile Camera",
         ttl_seconds: int = 300,
+        *,
+        device_type: str = "mobile_camera",
+        parent_session_id: Optional[str] = None,
+        investigation_id: Optional[str] = None,
     ) -> dict[str, Any]:
         token = f"pair_{secrets.token_urlsafe(18)}"
         channel_id = f"chan_{uuid.uuid4().hex[:12]}"
-        device_id = f"dev_mobile_{uuid.uuid4().hex[:8]}"
+        device_id = f"dev_{'browser' if device_type == 'browser_camera' else 'mobile'}_{uuid.uuid4().hex[:8]}"
         source_id = f"src_{uuid.uuid4().hex[:10]}"
         now = datetime.now(timezone.utc)
         expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
         now_str = now.isoformat()
+        resolved_type = (
+            device_type
+            if device_type in ("mobile_camera", "browser_camera", "laptop_camera")
+            else "mobile_camera"
+        )
 
         with self._lock, self._connect() as conn:
+            active_demo = parent_session_id or self._get_state_value(conn, "demo_session_id", "demo_default")
             conn.execute(
                 """
                 INSERT INTO pairing_sessions (
-                    token, channel_id, device_id, source_id, device_name, status, expires_at, created_at, client_info_json
-                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, '{}')
+                    token, channel_id, device_id, source_id, device_name, device_type,
+                    parent_session_id, investigation_id, status, expires_at, created_at, client_info_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, '{}')
                 """,
-                (token, channel_id, device_id, source_id, device_name, expires_at, now_str),
+                (
+                    token,
+                    channel_id,
+                    device_id,
+                    source_id,
+                    device_name,
+                    resolved_type,
+                    active_demo,
+                    investigation_id,
+                    expires_at,
+                    now_str,
+                ),
             )
             # Pre-register pending device placeholder (automatically cleaned if QR expires un-scanned)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO devices (
-                    device_id, source_id, channel_id, device_name, device_type, status, session_id, fps, frame_count, last_heartbeat, created_at, metadata_json
-                ) VALUES (?, ?, ?, ?, 'mobile_camera', 'idle', NULL, 0.0, 0, ?, ?, '{}')
+                    device_id, source_id, channel_id, device_name, device_type, status, session_id,
+                    parent_session_id, investigation_id, fps, frame_count, last_heartbeat, created_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, 'idle', NULL, ?, ?, 0.0, 0, ?, ?, '{}')
                 """,
-                (device_id, source_id, channel_id, device_name, now_str, now_str),
+                (
+                    device_id,
+                    source_id,
+                    channel_id,
+                    device_name,
+                    resolved_type,
+                    active_demo,
+                    investigation_id,
+                    now_str,
+                    now_str,
+                ),
             )
 
         return {
@@ -775,6 +966,9 @@ class IntegrityDatabase:
             "device_id": device_id,
             "source_id": source_id,
             "device_name": device_name,
+            "device_type": resolved_type,
+            "parent_session_id": active_demo,
+            "investigation_id": investigation_id,
             "expires_at": expires_at,
             "expires_in_sec": ttl_seconds,
             "status": "pending",
@@ -823,6 +1017,9 @@ class IntegrityDatabase:
                 "device_id": row["device_id"],
                 "source_id": row["source_id"] if "source_id" in keys else None,
                 "device_name": row["device_name"],
+                "device_type": row["device_type"] if "device_type" in keys and row["device_type"] else "mobile_camera",
+                "parent_session_id": row["parent_session_id"] if "parent_session_id" in keys else None,
+                "investigation_id": row["investigation_id"] if "investigation_id" in keys else None,
                 "status": status,
                 "expires_at": row["expires_at"],
                 "expires_in_sec": remaining_sec,
@@ -852,8 +1049,13 @@ class IntegrityDatabase:
         reconnect_token = f"rec_{secrets.token_urlsafe(24)}"
         reconnect_hash = hash_token(reconnect_token)
         source_id = session.get("source_id") or f"src_{uuid.uuid4().hex[:10]}"
+        device_type = session.get("device_type") or "mobile_camera"
+        parent_session_id = session.get("parent_session_id")
+        investigation_id = session.get("investigation_id")
 
         with self._lock, self._connect() as conn:
+            if not parent_session_id:
+                parent_session_id = self._get_state_value(conn, "demo_session_id", "demo_default")
             conn.execute(
                 """
                 UPDATE pairing_sessions
@@ -867,15 +1069,19 @@ class IntegrityDatabase:
                 """
                 INSERT INTO devices (
                     device_id, source_id, channel_id, device_name, device_type, status, session_id,
-                    reconnect_token, reconnect_token_hash, session_expires_at, last_error, camera_facing, disconnected_at,
+                    parent_session_id, investigation_id, reconnect_token, reconnect_token_hash,
+                    session_expires_at, last_error, camera_facing, disconnected_at,
                     fps, frame_count, last_heartbeat, created_at, metadata_json
-                ) VALUES (?, ?, ?, ?, 'mobile_camera', 'connected', ?, NULL, ?, ?, NULL, ?, NULL, 0.0, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'connected', ?, ?, ?, NULL, ?, ?, NULL, ?, NULL, 0.0, 0, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     status = 'connected',
                     device_name = excluded.device_name,
+                    device_type = excluded.device_type,
                     source_id = COALESCE(devices.source_id, excluded.source_id),
                     channel_id = excluded.channel_id,
                     session_id = excluded.session_id,
+                    parent_session_id = COALESCE(devices.parent_session_id, excluded.parent_session_id),
+                    investigation_id = COALESCE(devices.investigation_id, excluded.investigation_id),
                     reconnect_token = NULL,
                     reconnect_token_hash = excluded.reconnect_token_hash,
                     session_expires_at = excluded.session_expires_at,
@@ -890,7 +1096,10 @@ class IntegrityDatabase:
                     source_id,
                     session["channel_id"],
                     final_name,
+                    device_type,
                     session_id,
+                    parent_session_id,
+                    investigation_id,
                     reconnect_hash,
                     session_expires_at,
                     camera_facing,
@@ -905,8 +1114,12 @@ class IntegrityDatabase:
 
         session["status"] = "paired"
         session["device_name"] = final_name
+        session["device_type"] = device_type
         session["source_id"] = source_id
         session["session_id"] = session_id
+        session["parent_session_id"] = parent_session_id
+        session["investigation_id"] = investigation_id
+        session["origin_assurance"] = "LIVE_CAPTURE_SESSION_BOUND"
         session["reconnect_token"] = reconnect_token
         session["session_expires_at"] = session_expires_at
         return session
@@ -1087,7 +1300,7 @@ class IntegrityDatabase:
             exp_devs = conn.execute(
                 """
                 SELECT device_id, channel_id FROM devices
-                WHERE device_type = 'mobile_camera'
+                WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera')
                   AND status NOT IN ('disconnected', 'expired')
                   AND session_expires_at IS NOT NULL
                   AND session_expires_at <= ?
@@ -1109,7 +1322,7 @@ class IntegrityDatabase:
             drop_devs = conn.execute(
                 """
                 SELECT device_id, channel_id, status, last_heartbeat FROM devices
-                WHERE device_type = 'mobile_camera'
+                WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera')
                   AND status IN ('streaming', 'connected', 'reconnecting')
                 """
             ).fetchall()
@@ -1451,9 +1664,9 @@ class IntegrityDatabase:
             raise LookupError(f"Unknown device '{device_id}'. Pair the device first.")
         if dev["status"] in ("disconnected", "expired"):
             raise PermissionError(f"Device '{device_id}' session is {dev['status']} and cannot ingest frames.")
-        if dev["device_type"] == "mobile_camera" and (not dev.get("session_id") or session_id == "default"):
+        if dev["device_type"] in ("mobile_camera", "browser_camera", "laptop_camera") and (not dev.get("session_id") or session_id == "default"):
             raise PermissionError(
-                f"Session isolation violation: mobile device '{device_id}' requires an active paired session_id."
+                f"Session isolation violation: device '{device_id}' requires an active paired session_id."
             )
         if session_id and dev.get("session_id") and session_id != dev["session_id"]:
             raise PermissionError(
@@ -1608,8 +1821,8 @@ class IntegrityDatabase:
                     """
                     INSERT INTO signed_checkpoints (
                         checkpoint_number, session_id, start_frame_id, end_frame_id,
-                        chain_head, algorithm, public_key_fingerprint, signature_hex, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        chain_head, algorithm, key_id, key_version, public_key_fingerprint, signature_hex, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cp_num,
@@ -1618,6 +1831,8 @@ class IntegrityDatabase:
                         new_fid,
                         chain_hash,
                         "Ed25519",
+                        cp_res.get("key_id") or pub_id.get("key_id"),
+                        int(cp_res.get("key_version") or pub_id.get("key_version") or 1),
                         pub_id["public_key_fingerprint"],
                         sig_hex,
                         cp_created_at,
@@ -1627,6 +1842,7 @@ class IntegrityDatabase:
                 checkpoint_created = True
                 checkpoint_obj = cp_res
 
+            dev_source_type = str(dev.get("device_type") or "mobile_camera")
             conn.execute(
                 """
                 INSERT INTO chain_records (
@@ -1634,12 +1850,13 @@ class IntegrityDatabase:
                     source_seq, client_seq, timestamp, frame_hash, dhash, previous_hash, chain_hash,
                     source_previous_hash, source_chain_hash, ingestion_status,
                     chain_protocol, checkpoint_id, byte_size, encoding
-                ) VALUES (?, ?, ?, 'mobile_camera', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FS1-LINK', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FS1-LINK', ?, ?, ?)
                 """,
                 (
                     new_seq,
                     new_fid,
                     effective_session,
+                    dev_source_type,
                     device_id,
                     source_id,
                     src_info["source_seq"],
@@ -1719,6 +1936,8 @@ class IntegrityDatabase:
 
     @staticmethod
     def _row_to_checkpoint(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
+        fp = str(row["public_key_fingerprint"])
         return {
             "checkpoint_number": int(row["checkpoint_number"]),
             "session_id": str(row["session_id"]),
@@ -1726,7 +1945,9 @@ class IntegrityDatabase:
             "end_frame_id": int(row["end_frame_id"]),
             "chain_head": str(row["chain_head"]),
             "algorithm": str(row["algorithm"]),
-            "public_key_fingerprint": str(row["public_key_fingerprint"]),
+            "key_id": (row["key_id"] if "key_id" in keys and row["key_id"] else fp[:16]),
+            "key_version": int(row["key_version"]) if "key_version" in keys and row["key_version"] is not None else 1,
+            "public_key_fingerprint": fp,
             "signature_hex": str(row["signature_hex"]),
             "created_at": str(row["created_at"]),
         }
@@ -1894,6 +2115,8 @@ class IntegrityDatabase:
                                 checkpoint["end_frame_id"],
                                 checkpoint["chain_head"],
                                 checkpoint["algorithm"],
+                                checkpoint.get("key_id") or checkpoint["public_key_fingerprint"][:16],
+                                int(checkpoint.get("key_version") or 1),
                                 checkpoint["public_key_fingerprint"],
                                 checkpoint["signature_hex"],
                                 checkpoint["created_at"],
@@ -1973,9 +2196,9 @@ class IntegrityDatabase:
                         """
                         INSERT OR REPLACE INTO signed_checkpoints (
                             checkpoint_number, session_id, start_frame_id, end_frame_id,
-                            chain_head, algorithm, public_key_fingerprint,
+                            chain_head, algorithm, key_id, key_version, public_key_fingerprint,
                             signature_hex, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         cp_rows,
                     )
@@ -2380,8 +2603,8 @@ class IntegrityDatabase:
                         """
                         INSERT INTO sim_signed_checkpoints (
                             checkpoint_number, session_id, start_frame_id, end_frame_id,
-                            chain_head, algorithm, public_key_fingerprint, signature_hex, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            chain_head, algorithm, key_id, key_version, public_key_fingerprint, signature_hex, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             int(cp["checkpoint_number"]),
@@ -2390,6 +2613,8 @@ class IntegrityDatabase:
                             int(cp["end_frame_id"]),
                             str(cp["chain_head"]),
                             str(cp.get("algorithm", "Ed25519")),
+                            str(cp.get("key_id") or str(cp["public_key_fingerprint"])[:16]),
+                            int(cp.get("key_version") or 1),
                             str(cp["public_key_fingerprint"]),
                             str(cp["signature_hex"]),
                             str(cp["created_at"]),
@@ -2536,6 +2761,11 @@ class IntegrityDatabase:
                 conn.execute("DELETE FROM source_chains")
                 if not preserve_history:
                     conn.execute("DELETE FROM verification_history")
+                    conn.execute("DELETE FROM checkpoint_verification_history")
+                    conn.execute("DELETE FROM investigations")
+                    conn.execute("DELETE FROM live_sessions")
+                    conn.execute("DELETE FROM report_history")
+                    conn.execute("DELETE FROM evidence_audit_events")
                     conn.execute("DELETE FROM pairing_sessions")
                     conn.execute("DELETE FROM devices WHERE device_id != 'dev_laptop_webcam'")
                     conn.execute("UPDATE devices SET frame_count = 0, fps = 0.0 WHERE device_id = 'dev_laptop_webcam'")
@@ -2694,8 +2924,8 @@ class IntegrityDatabase:
                     INSERT OR REPLACE INTO uploaded_videos (
                         upload_id, filename, file_path, file_size_bytes,
                         duration_sec, fps, total_frames, width, height,
-                        file_sha256, uploaded_at, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        file_sha256, uploaded_at, session_id, investigation_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         video["upload_id"],
@@ -2710,9 +2940,21 @@ class IntegrityDatabase:
                         video["file_sha256"],
                         video["uploaded_at"],
                         video.get("session_id"),
+                        video.get("investigation_id"),
                     ),
                 )
                 conn.commit()
+        self.record_evidence_audit_event(
+            event_type="EVIDENCE_CREATED",
+            investigation_id=video.get("investigation_id"),
+            session_id=video.get("session_id"),
+            actor="host",
+            summary=f"Ingested original evidence file '{video['filename']}' ({int(video['file_size_bytes'])} bytes).",
+            details={
+                "upload_id": video["upload_id"],
+                "file_sha256": video["file_sha256"],
+            },
+        )
         return video
 
     def update_uploaded_video_session(self, upload_id: str, session_id: str) -> None:
@@ -2734,6 +2976,52 @@ class IntegrityDatabase:
                 ).fetchone()
                 return dict(row) if row is not None else None
 
+    def find_uploaded_video_by_sha256(self, file_sha256: str) -> Optional[dict[str, Any]]:
+        if not file_sha256:
+            return None
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT * FROM uploaded_videos
+                    WHERE file_sha256 = ?
+                    ORDER BY uploaded_at DESC
+                    LIMIT 1
+                    """,
+                    (str(file_sha256),),
+                ).fetchone()
+                return dict(row) if row is not None else None
+
+    def find_uploaded_video_by_meta(
+        self,
+        *,
+        filename: str,
+        file_size_bytes: Optional[int] = None,
+        file_sha256: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                if file_sha256:
+                    row = conn.execute(
+                        "SELECT * FROM uploaded_videos WHERE file_sha256 = ? ORDER BY uploaded_at DESC LIMIT 1",
+                        (str(file_sha256),),
+                    ).fetchone()
+                    if row is not None:
+                        return dict(row)
+                if filename and file_size_bytes is not None:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM uploaded_videos
+                        WHERE filename = ? AND file_size_bytes = ?
+                        ORDER BY uploaded_at DESC
+                        LIMIT 1
+                        """,
+                        (str(filename), int(file_size_bytes)),
+                    ).fetchone()
+                    if row is not None:
+                        return dict(row)
+                return None
+
     def list_uploaded_videos(self) -> list[dict[str, Any]]:
         with self._lock:
             with self._connect() as conn:
@@ -2741,6 +3029,200 @@ class IntegrityDatabase:
                     "SELECT * FROM uploaded_videos ORDER BY uploaded_at DESC"
                 ).fetchall()
                 return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Unified Forensic Investigations Persistence
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_investigation(row: sqlite3.Row) -> dict[str, Any]:
+        uid = row["upload_id"]
+        return {
+            "investigation_id": str(row["investigation_id"]),
+            "upload_id": uid,
+            "session_id": row["session_id"],
+            "source_id": row["source_id"],
+            "reference_id": row["reference_id"],
+            "latest_job_id": row["latest_job_id"],
+            "filename": str(row["filename"]),
+            "file_fingerprint": row["file_fingerprint"],
+            "file_size_bytes": int(row["file_size_bytes"] or 0),
+            "media_metadata": json.loads(row["media_metadata_json"] or "{}"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "processing_status": str(row["processing_status"] or "UPLOADED"),
+            "current_stage": str(row["current_stage"] or "file_validation"),
+            "pipeline_stages": json.loads(row["pipeline_stages_json"] or "[]"),
+            "progress_percent": float(row["progress_percent"] or 0.0),
+            "frame_count": int(row["frame_count"] or 0),
+            "verified_frames": int(row["verified_frames"] or 0),
+            "affected_frames": int(row["affected_frames"] or 0),
+            "verification_status": str(row["verification_status"] or "UNVERIFIABLE"),
+            "verdict": row["verdict"],
+            "failure_reason": row["failure_reason"],
+            "mode": row["mode"],
+            "checkpoints": json.loads(row["checkpoints_json"] or "[]"),
+            "checkpoints_count": len(json.loads(row["checkpoints_json"] or "[]")),
+            "evidence_summary": json.loads(row["evidence_summary_json"] or "{}"),
+            "video_stream_url": f"/api/videos/{uid}/stream" if uid else None,
+        }
+
+    def upsert_investigation(self, data: dict[str, Any]) -> dict[str, Any]:
+        inv_id = str(data["investigation_id"])
+        now = utc_now_iso()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT * FROM investigations WHERE investigation_id = ?",
+                    (inv_id,),
+                ).fetchone()
+                cur = self._row_to_investigation(existing) if existing is not None else {}
+
+                merged_upload = data.get("upload_id", cur.get("upload_id"))
+                merged_session = data.get("session_id", cur.get("session_id"))
+                merged_source = data.get("source_id", cur.get("source_id"))
+                merged_ref = data.get("reference_id", cur.get("reference_id"))
+                merged_job = data.get("latest_job_id", cur.get("latest_job_id"))
+                merged_filename = data.get("filename") or cur.get("filename") or "Unknown Source"
+                merged_fp = data.get("file_fingerprint", cur.get("file_fingerprint"))
+                merged_size = int(data.get("file_size_bytes", cur.get("file_size_bytes", 0)) or 0)
+                merged_meta = data.get("media_metadata") if data.get("media_metadata") is not None else cur.get("media_metadata", {})
+                created_at = cur.get("created_at") or data.get("created_at") or now
+                updated_at = data.get("updated_at") or now
+                proc_status = data.get("processing_status", cur.get("processing_status", "UPLOADED"))
+                cur_stage = data.get("current_stage", cur.get("current_stage", "file_validation"))
+                stages = data.get("pipeline_stages") if data.get("pipeline_stages") is not None else cur.get("pipeline_stages", [])
+                pct = float(data.get("progress_percent", cur.get("progress_percent", 0.0)) or 0.0)
+                frame_count = int(data.get("frame_count", cur.get("frame_count", 0)) or 0)
+                verified_frames = int(data.get("verified_frames", cur.get("verified_frames", 0)) or 0)
+                affected_frames = int(data.get("affected_frames", cur.get("affected_frames", 0)) or 0)
+                ver_status = data.get("verification_status", cur.get("verification_status", "UNVERIFIABLE"))
+                verdict = data.get("verdict", cur.get("verdict"))
+                failure_reason = data.get("failure_reason", cur.get("failure_reason"))
+                mode = data.get("mode", cur.get("mode"))
+                checkpoints = data.get("checkpoints") if data.get("checkpoints") is not None else cur.get("checkpoints", [])
+                ev_summary = data.get("evidence_summary") if data.get("evidence_summary") is not None else cur.get("evidence_summary", {})
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO investigations (
+                        investigation_id, upload_id, session_id, source_id, reference_id,
+                        latest_job_id, filename, file_fingerprint, file_size_bytes,
+                        media_metadata_json, created_at, updated_at, processing_status,
+                        current_stage, pipeline_stages_json, progress_percent, frame_count,
+                        verified_frames, affected_frames, verification_status, verdict,
+                        failure_reason, mode, checkpoints_json, evidence_summary_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        inv_id,
+                        merged_upload,
+                        merged_session,
+                        merged_source,
+                        merged_ref,
+                        merged_job,
+                        merged_filename,
+                        merged_fp,
+                        merged_size,
+                        json.dumps(merged_meta),
+                        created_at,
+                        updated_at,
+                        proc_status,
+                        cur_stage,
+                        json.dumps(stages),
+                        pct,
+                        frame_count,
+                        verified_frames,
+                        affected_frames,
+                        ver_status,
+                        verdict,
+                        failure_reason,
+                        mode,
+                        json.dumps(checkpoints),
+                        json.dumps(ev_summary),
+                    ),
+                )
+                if merged_upload:
+                    conn.execute(
+                        "UPDATE uploaded_videos SET investigation_id = COALESCE(investigation_id, ?) WHERE upload_id = ?",
+                        (inv_id, merged_upload),
+                    )
+                row = conn.execute(
+                    "SELECT * FROM investigations WHERE investigation_id = ?",
+                    (inv_id,),
+                ).fetchone()
+                conn.commit()
+                return self._row_to_investigation(row)
+
+    def get_investigation(self, investigation_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM investigations WHERE investigation_id = ?",
+                    (investigation_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                inv = self._row_to_investigation(row)
+                inc_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM incidents WHERE session_id = ? OR details_json LIKE ?",
+                        (inv.get("session_id") or "", f"%{investigation_id}%"),
+                    ).fetchone()[0]
+                )
+                inv["incidents_count"] = inc_count
+                return inv
+
+    def get_investigation_by_upload(self, upload_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM investigations WHERE upload_id = ? ORDER BY updated_at DESC LIMIT 1",
+                    (upload_id,),
+                ).fetchone()
+                return self._row_to_investigation(row) if row is not None else None
+
+    def get_investigation_by_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM investigations WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                return self._row_to_investigation(row) if row is not None else None
+
+    def list_investigations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM investigations ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                items: list[dict[str, Any]] = []
+                for r in rows:
+                    inv = self._row_to_investigation(r)
+                    sess_id = inv.get("session_id")
+                    inc_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM incidents WHERE session_id = ? OR details_json LIKE ?",
+                            (sess_id or "", f"%{inv['investigation_id']}%"),
+                        ).fetchone()[0]
+                    )
+                    inv["incidents_count"] = inc_count
+                    items.append(inv)
+                return items
+
+    def delete_investigation(self, investigation_id: str) -> bool:
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "DELETE FROM investigations WHERE investigation_id = ?",
+                    (investigation_id,),
+                )
+                conn.commit()
+                return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Trusted FrameSeal References & Verification History
@@ -2793,6 +3275,173 @@ class IntegrityDatabase:
                 ).fetchone()
                 return dict(row) if row is not None else None
 
+    def record_evidence_audit_event(
+        self,
+        *,
+        event_type: str,
+        summary: str,
+        investigation_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        report_id: Optional[str] = None,
+        actor: str = "system",
+        details: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Append an immutable custody / lifecycle audit event without mutating original evidence."""
+        entry = {
+            "event_id": f"evt_{uuid.uuid4().hex[:12]}",
+            "investigation_id": investigation_id,
+            "session_id": session_id,
+            "report_id": report_id,
+            "event_type": str(event_type),
+            "actor": str(actor or "system"),
+            "summary": str(summary),
+            "details": details or {},
+            "created_at": utc_now_iso(),
+        }
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO evidence_audit_events (
+                    event_id, investigation_id, session_id, report_id,
+                    event_type, actor, summary, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry["event_id"],
+                    entry["investigation_id"],
+                    entry["session_id"],
+                    entry["report_id"],
+                    entry["event_type"],
+                    entry["actor"],
+                    entry["summary"],
+                    json.dumps(entry["details"]),
+                    entry["created_at"],
+                ),
+            )
+            conn.commit()
+        return entry
+
+    def list_evidence_audit_events(
+        self,
+        *,
+        investigation_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if investigation_id and session_id:
+                clauses.append("(investigation_id = ? OR session_id = ?)")
+                params.extend([investigation_id, session_id])
+            elif investigation_id:
+                clauses.append("investigation_id = ?")
+                params.append(investigation_id)
+            elif session_id:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            rows = conn.execute(
+                f"SELECT * FROM evidence_audit_events {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                details = {}
+                try:
+                    details = json.loads(r["details_json"] or "{}")
+                except Exception:
+                    pass
+                out.append(
+                    {
+                        "event_id": str(r["event_id"]),
+                        "investigation_id": r["investigation_id"],
+                        "session_id": r["session_id"],
+                        "report_id": r["report_id"],
+                        "event_type": str(r["event_type"]),
+                        "actor": str(r["actor"]),
+                        "summary": str(r["summary"]),
+                        "details": details,
+                        "created_at": str(r["created_at"]),
+                    }
+                )
+            return out
+
+    def record_report_export(self, entry: dict[str, Any]) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO report_history (
+                    report_id, investigation_id, session_id, source_id, filename,
+                    format, summary_classification, report_sha256, frame_count,
+                    checkpoint_count, created_by, created_at, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(entry["report_id"]),
+                    entry.get("investigation_id"),
+                    entry.get("session_id"),
+                    entry.get("source_id"),
+                    str(entry.get("filename") or "Unknown Source"),
+                    str(entry.get("format") or "json"),
+                    str(entry.get("summary_classification") or "VERIFICATION_UNAVAILABLE"),
+                    str(entry.get("report_sha256") or ""),
+                    int(entry.get("frame_count", 0)),
+                    int(entry.get("checkpoint_count", 0)),
+                    str(entry.get("created_by") or "host"),
+                    str(entry.get("created_at") or utc_now_iso()),
+                    json.dumps(entry.get("summary") or {}),
+                ),
+            )
+            conn.commit()
+        return entry
+
+    def list_report_history(
+        self,
+        *,
+        investigation_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if investigation_id:
+                rows = conn.execute(
+                    "SELECT * FROM report_history WHERE investigation_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (investigation_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM report_history ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                summary = {}
+                try:
+                    summary = json.loads(r["summary_json"] or "{}")
+                except Exception:
+                    pass
+                out.append(
+                    {
+                        "report_id": str(r["report_id"]),
+                        "investigation_id": r["investigation_id"],
+                        "session_id": r["session_id"],
+                        "source_id": r["source_id"],
+                        "filename": str(r["filename"]),
+                        "format": str(r["format"]),
+                        "summary_classification": str(r["summary_classification"]),
+                        "report_sha256": str(r["report_sha256"]),
+                        "frame_count": int(r["frame_count"]),
+                        "checkpoint_count": int(r["checkpoint_count"]),
+                        "created_by": str(r["created_by"]),
+                        "created_at": str(r["created_at"]),
+                        "summary": summary,
+                    }
+                )
+            return out
+
     def record_verification_history(self, entry: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             with self._connect() as conn:
@@ -2803,8 +3452,8 @@ class IntegrityDatabase:
                         job_id, upload_id, filename, mode, verdict,
                         verified_frames, total_frames, affected_frames,
                         first_affected_frame, reason, reference_id,
-                        duration_ms, created_at, details_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        duration_ms, created_at, details_json, investigation_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry["job_id"],
@@ -2821,9 +3470,21 @@ class IntegrityDatabase:
                         float(entry.get("duration_ms", 0.0)),
                         entry["created_at"],
                         json.dumps(entry.get("details", {})),
+                        entry.get("investigation_id"),
                     ),
                 )
                 conn.commit()
+        self.record_evidence_audit_event(
+            event_type="ANALYSIS_COMPLETED",
+            investigation_id=entry.get("investigation_id"),
+            session_id=entry.get("reference_id"),
+            actor="host",
+            summary=(
+                f"Completed {entry['mode']} analysis on '{entry['filename']}': "
+                f"verdict={entry['verdict']} ({entry.get('verified_frames', 0)}/{entry.get('total_frames', 0)} verified)."
+            ),
+            details={"job_id": entry["job_id"], "verdict": entry["verdict"]},
+        )
         return entry
 
     def list_verification_history(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -2850,6 +3511,7 @@ class IntegrityDatabase:
                         ),
                         "reason": r["reason"],
                         "reference_id": r["reference_id"],
+                        "investigation_id": r["investigation_id"] if "investigation_id" in r.keys() else None,
                         "duration_ms": float(r["duration_ms"]),
                         "created_at": str(r["created_at"]),
                         "details": json.loads(r["details_json"] or "{}"),
@@ -2882,10 +3544,71 @@ class IntegrityDatabase:
                     ),
                     "reason": r["reason"],
                     "reference_id": r["reference_id"],
+                    "investigation_id": r["investigation_id"] if "investigation_id" in r.keys() else None,
                     "duration_ms": float(r["duration_ms"]),
                     "created_at": str(r["created_at"]),
                     "details": json.loads(r["details_json"] or "{}"),
                 }
+
+    def record_checkpoint_verification(self, entry: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO checkpoint_verification_history (
+                        verification_id, verified_at, session_id, total_checkpoints,
+                        all_signatures_valid, all_heads_consistent, key_id, key_version,
+                        public_key_fingerprint, summary, results_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(entry["verification_id"]),
+                        str(entry["verified_at"]),
+                        entry.get("session_id"),
+                        int(entry.get("total_checkpoints", 0)),
+                        1 if entry.get("all_signatures_valid", True) else 0,
+                        1 if entry.get("all_heads_consistent", True) else 0,
+                        entry.get("key_id"),
+                        int(entry.get("key_version") or 1),
+                        entry.get("public_key_fingerprint"),
+                        str(entry.get("summary") or ""),
+                        json.dumps(entry.get("results") or []),
+                    ),
+                )
+                conn.commit()
+        self.record_evidence_audit_event(
+            event_type="VERIFICATION_EVENT",
+            session_id=entry.get("session_id"),
+            actor="host",
+            summary=str(entry.get("summary") or "Executed Ed25519 checkpoint verification."),
+            details={"verification_id": entry["verification_id"]},
+        )
+        return entry
+
+    def list_checkpoint_verifications(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM checkpoint_verification_history ORDER BY verified_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                return [
+                    {
+                        "verification_id": str(r["verification_id"]),
+                        "verified_at": str(r["verified_at"]),
+                        "session_id": r["session_id"],
+                        "total_checkpoints": int(r["total_checkpoints"]),
+                        "all_signatures_valid": bool(r["all_signatures_valid"]),
+                        "all_heads_consistent": bool(r["all_heads_consistent"]),
+                        "key_id": r["key_id"],
+                        "key_version": int(r["key_version"] or 1),
+                        "public_key_fingerprint": r["public_key_fingerprint"],
+                        "summary": str(r["summary"]),
+                        "results": json.loads(r["results_json"] or "[]"),
+                    }
+                    for r in rows
+                ]
 
     def update_integrity_state(
         self,
@@ -2977,24 +3700,137 @@ class IntegrityDatabase:
     # ------------------------------------------------------------------
 
     def check_health(self) -> dict[str, Any]:
-        """Execute a real SQLite probe and report database file size & connectivity."""
+        """Execute a real SQLite probe, WAL mode check, and quick integrity verification."""
         try:
             with self._lock, self._connect() as conn:
                 conn.execute("SELECT 1").fetchone()
+                jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+                qc_row = conn.execute("PRAGMA quick_check(1)").fetchone()
             size_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
+            qc_val = str(qc_row[0]) if qc_row else "unknown"
             return {
-                "ok": True,
+                "ok": qc_val.lower() == "ok",
                 "db_name": self.db_path.name,
                 "size_bytes": int(size_bytes),
-                "error": None,
+                "journal_mode": str(jm_row[0]) if jm_row else "unknown",
+                "quick_check": qc_val,
+                "error": None if qc_val.lower() == "ok" else qc_val,
             }
         except Exception as exc:
             return {
                 "ok": False,
                 "db_name": self.db_path.name,
                 "size_bytes": 0,
+                "journal_mode": "unavailable",
+                "quick_check": "error",
                 "error": str(exc),
             }
+
+    def create_backup(
+        self,
+        backup_dir: Path | str,
+        *,
+        label: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create an atomic, WAL-consistent SQLite backup verified with PRAGMA quick_check."""
+        from app.security.hardening import ensure_within_directory, sanitize_filename
+
+        target_dir = Path(backup_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_id = f"bkp_{stamp}_{uuid.uuid4().hex[:8]}"
+        safe_suffix = ""
+        if label:
+            safe_lbl = sanitize_filename(label, fallback="", max_len=32).rsplit(".", 1)[0]
+            if safe_lbl:
+                safe_suffix = f"_{safe_lbl}"
+        filename = f"{backup_id}{safe_suffix}.sqlite3"
+        final_path = ensure_within_directory(target_dir, filename)
+        part_path = ensure_within_directory(target_dir, f".{filename}.part")
+
+        try:
+            with self._lock, self._connect() as src_conn:
+                dst_conn = sqlite3.connect(str(part_path), timeout=30.0)
+                try:
+                    src_conn.backup(dst_conn)
+                    dst_conn.commit()
+                    qc_row = dst_conn.execute("PRAGMA quick_check(1)").fetchone()
+                    qc_val = str(qc_row[0]) if qc_row else "unknown"
+                    if qc_val.lower() != "ok":
+                        raise RuntimeError(f"Backup integrity check failed: {qc_val}")
+                finally:
+                    dst_conn.close()
+
+            part_path.replace(final_path)
+            sha = hashlib.sha256()
+            with open(final_path, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    sha.update(chunk)
+
+            if self._telemetry is not None:
+                self._telemetry.record_event(
+                    category="database",
+                    code="BACKUP_CREATED",
+                    message=f"Created verified SQLite backup '{filename}'.",
+                    severity="INFO",
+                    counter="backup_operations",
+                    details={"backup_id": backup_id, "size_bytes": final_path.stat().st_size},
+                )
+
+            return {
+                "backup_id": backup_id,
+                "filename": filename,
+                "size_bytes": int(final_path.stat().st_size),
+                "sha256": sha.hexdigest(),
+                "quick_check": "ok",
+                "created_at": utc_now_iso(),
+            }
+        except Exception as exc:
+            part_path.unlink(missing_ok=True)
+            if self._telemetry is not None:
+                self._telemetry.record_event(
+                    category="database",
+                    code="BACKUP_FAILED",
+                    message=f"SQLite backup failed: {exc}",
+                    severity="ERROR",
+                    counter="database_errors",
+                )
+            raise
+
+    def list_backups(self, backup_dir: Path | str) -> list[dict[str, Any]]:
+        """List verified local SQLite backups sorted newest-first without leaking host filesystem paths."""
+        from app.security.hardening import ensure_within_directory
+
+        target_dir = Path(backup_dir)
+        if not target_dir.is_dir():
+            return []
+
+        items: list[dict[str, Any]] = []
+        for entry in sorted(target_dir.glob("*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                safe_entry = ensure_within_directory(target_dir, entry.name)
+            except ValueError:
+                continue
+            if not safe_entry.is_file():
+                continue
+            stat = safe_entry.stat()
+            items.append(
+                {
+                    "backup_id": safe_entry.stem.split("_")[0] + "_" + safe_entry.stem.split("_")[1]
+                    if len(safe_entry.stem.split("_")) >= 2
+                    else safe_entry.stem,
+                    "filename": safe_entry.name,
+                    "size_bytes": int(stat.st_size),
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                }
+            )
+        return items
 
     def get_demo_session(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -3027,6 +3863,17 @@ class IntegrityDatabase:
                 (now_iso,),
             )
             conn.execute("DELETE FROM ws_tickets WHERE role = 'observer'")
+            conn.execute(
+                "UPDATE live_sessions SET status = 'shutdown', ended_at = COALESCE(ended_at, ?) WHERE status = 'active'",
+                (now_iso,),
+            )
+            conn.execute(
+                """
+                INSERT INTO live_sessions (session_id, label, status, investigation_id, created_at, ended_at)
+                VALUES (?, ?, 'active', NULL, ?, NULL)
+                """,
+                (new_id, eff_label, now_iso),
+            )
             self._set_state_value(conn, "demo_session_id", new_id)
             self._set_state_value(conn, "demo_session_status", "active")
             self._set_state_value(conn, "demo_session_label", eff_label)
@@ -3044,6 +3891,7 @@ class IntegrityDatabase:
         now_iso = utc_now_iso()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            active_demo_id = self._get_state_value(conn, "demo_session_id", "demo_default")
             obs_cur = conn.execute(
                 """
                 UPDATE auth_tokens
@@ -3053,7 +3901,7 @@ class IntegrityDatabase:
                 (now_iso,),
             )
             dev_rows = conn.execute(
-                "SELECT device_id, channel_id FROM devices WHERE device_type = 'mobile_camera' AND status != 'disconnected'"
+                "SELECT device_id, channel_id FROM devices WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera') AND status != 'disconnected'"
             ).fetchall()
             disconnected_channels = [str(r["channel_id"]) for r in dev_rows if r["channel_id"]]
             disconnected_devices = [str(r["device_id"]) for r in dev_rows]
@@ -3062,7 +3910,7 @@ class IntegrityDatabase:
                 UPDATE devices
                 SET status = 'disconnected', reconnect_token = NULL,
                     disconnected_at = ?, fps = 0.0
-                WHERE device_type = 'mobile_camera' AND status != 'disconnected'
+                WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera') AND status != 'disconnected'
                 """,
                 (now_iso,),
             )
@@ -3076,16 +3924,86 @@ class IntegrityDatabase:
             conn.execute(
                 "UPDATE source_chains SET status = 'disconnected', fps = 0.0 WHERE device_id != 'dev_laptop_webcam'"
             )
+            conn.execute(
+                "UPDATE live_sessions SET status = 'shutdown', ended_at = ? WHERE session_id = ? OR status = 'active'",
+                (now_iso, active_demo_id),
+            )
             conn.execute("DELETE FROM ws_tickets")
             self._set_state_value(conn, "demo_session_status", "shutdown")
             conn.commit()
         return {
+            "demo_session_id": active_demo_id,
             "revoked_observers": int(obs_cur.rowcount or 0),
             "disconnected_devices": disconnected_devices,
             "disconnected_channels": disconnected_channels,
             "status": "shutdown",
             "shutdown_at": now_iso,
         }
+
+    def list_live_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+        """List persisted active and historical live multi-device sessions with device & frame counts."""
+        with self._lock, self._connect() as conn:
+            sess_rows = conn.execute(
+                "SELECT * FROM live_sessions ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            dev_rows = conn.execute(
+                "SELECT * FROM devices WHERE device_type IN ('mobile_camera', 'browser_camera', 'laptop_camera') ORDER BY created_at ASC"
+            ).fetchall()
+            src_rows = conn.execute("SELECT * FROM source_chains").fetchall()
+            src_by_dev = {str(s["device_id"]): dict(s) for s in src_rows}
+            cp_rows = conn.execute("SELECT session_id, COUNT(*) AS c FROM signed_checkpoints GROUP BY session_id").fetchall()
+            cp_by_sess = {str(c["session_id"]): int(c["c"]) for c in cp_rows}
+
+            results: list[dict[str, Any]] = []
+            for idx, sr in enumerate(sess_rows):
+                sid = str(sr["session_id"])
+                matched_devs = []
+                for dr in dev_rows:
+                    p_sid = dr["parent_session_id"] if "parent_session_id" in dr.keys() else None
+                    if p_sid == sid or (p_sid is None and idx == len(sess_rows) - 1):
+                        d_item = self._row_to_device(dr)
+                        src = src_by_dev.get(str(dr["device_id"]))
+                        if src:
+                            d_item["source_frames"] = int(src.get("total_frames") or 0)
+                            d_item["verification_status"] = src.get("verification_status", "UNVERIFIED")
+                        matched_devs.append(d_item)
+
+                dev_sessions = [str(d["session_id"]) for d in matched_devs if d.get("session_id")]
+                total_frames = sum(
+                    int(d.get("source_frames", d.get("frame_count", 0)) or 0)
+                    for d in matched_devs
+                )
+                checkpoint_count = sum(cp_by_sess.get(ms, 0) for ms in dev_sessions)
+                statuses = {str(d.get("verification_status") or "").upper() for d in matched_devs}
+                if "COMPROMISED" in statuses or "TAMPERED" in statuses:
+                    agg_status = "COMPROMISED"
+                elif matched_devs and all(s == "INTACT" for s in statuses if s):
+                    agg_status = "INTACT"
+                elif total_frames > 0:
+                    agg_status = "UNVERIFIED"
+                else:
+                    agg_status = "EMPTY"
+
+                results.append(
+                    {
+                        "session_id": sid,
+                        "label": str(sr["label"]),
+                        "status": str(sr["status"]),
+                        "investigation_id": sr["investigation_id"],
+                        "created_at": str(sr["created_at"]),
+                        "ended_at": sr["ended_at"],
+                        "origin_assurance": "LIVE_CAPTURE_SESSION_BOUND",
+                        "device_count": len(matched_devs),
+                        "total_frames": total_frames,
+                        "checkpoint_count": checkpoint_count,
+                        "verification_status": agg_status,
+                        "source_ids": [d["source_id"] for d in matched_devs if d.get("source_id")],
+                        "device_sessions": dev_sessions,
+                        "devices": matched_devs,
+                    }
+                )
+            return results
 
     def issue_host_token(self, label: str = "Laptop 1 Host", ttl_seconds: int = 43200) -> dict[str, Any]:
         raw_token = f"fshost_{secrets.token_urlsafe(24)}"

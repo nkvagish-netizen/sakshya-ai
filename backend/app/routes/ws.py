@@ -19,6 +19,15 @@ async def websocket_live(
     ctx = websocket.app.state.ctx
     principal = resolve_ws_principal(websocket, ticket=ticket)
     if principal.role not in (Role.HOST, Role.OBSERVER):
+        telemetry = getattr(ctx, "telemetry", None)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="auth",
+                code="WS_AUTH_REJECTED",
+                message=principal.auth_error_message or "Unauthorized WebSocket subscription attempt.",
+                severity="WARNING",
+                counter="auth_failures",
+            )
         await websocket.close(
             code=4003,
             reason=(principal.auth_error_message or "Unauthorized WebSocket subscription")[:120],
@@ -47,7 +56,15 @@ async def websocket_live(
                 await ctx.ws.send_to_client(websocket, "pong", {})
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        telemetry = getattr(ctx, "telemetry", None)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="stream",
+                code="WS_SESSION_ERROR",
+                message=f"WebSocket connection terminated with error: {exc}",
+                severity="WARNING",
+                counter="stream_failures",
+            )
     finally:
         await ctx.ws.disconnect(websocket)

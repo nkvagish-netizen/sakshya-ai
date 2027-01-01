@@ -1,26 +1,49 @@
 import React, { Suspense, lazy, useState, useCallback, useRef, useEffect } from 'react';
 import { Lock, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { LandingPage } from './components/LandingPage';
 import { WorkspaceShell } from './components/workspace/WorkspaceShell';
-import { OverviewView } from './components/workspace/OverviewView';
-import { LiveMonitorView } from './components/workspace/LiveMonitorView';
-import { VideoAnalysisView } from './components/workspace/VideoAnalysisView';
-import { FrameExplorerView } from './components/workspace/FrameExplorerView';
-import { HashChainExplorer } from './components/HashChainExplorer';
-import { CheckpointsView } from './components/workspace/CheckpointsView';
-import { AttackLabView } from './components/workspace/AttackLabView';
-import { IncidentForensicsView } from './components/workspace/IncidentForensicsView';
-import { ReportsView } from './components/workspace/ReportsView';
-import { SettingsView } from './components/workspace/SettingsView';
-import MultiDeviceWallView from './components/workspace/MultiDeviceWallView';
-import ForensicReplayView from './components/workspace/ForensicReplayView';
-const Interactive3DHashChain = lazy(() =>
-  import('./components/workspace/Interactive3DHashChain')
-);
-import MobileCameraView from './components/mobile/MobileCameraView';
 import { ToastContainer } from './components/ToastContainer';
 import { useVideoIntegrity } from './hooks/useVideoIntegrity';
 import * as api from './services/api';
+
+const LandingPage = lazy(() => import('./components/LandingPage'));
+const MobileCameraView = lazy(() => import('./components/mobile/MobileCameraView'));
+const OverviewView = lazy(() =>
+  import('./components/workspace/OverviewView').then((m) => ({ default: m.OverviewView || m.default }))
+);
+const LiveMonitorView = lazy(() => import('./components/workspace/LiveMonitorView'));
+const MultiDeviceWallView = lazy(() => import('./components/workspace/MultiDeviceWallView'));
+const VideoAnalysisView = lazy(() => import('./components/workspace/VideoAnalysisView'));
+const FrameExplorerView = lazy(() => import('./components/workspace/FrameExplorerView'));
+const ForensicReplayView = lazy(() => import('./components/workspace/ForensicReplayView'));
+const Interactive3DHashChain = lazy(() =>
+  import('./components/workspace/Interactive3DHashChain')
+);
+const HashChainExplorer = lazy(() =>
+  import('./components/HashChainExplorer').then((m) => ({ default: m.HashChainExplorer || m.default }))
+);
+const CheckpointsView = lazy(() => import('./components/workspace/CheckpointsView'));
+const AttackLabView = lazy(() => import('./components/workspace/AttackLabView'));
+const IncidentForensicsView = lazy(() => import('./components/workspace/IncidentForensicsView'));
+const ReportsView = lazy(() => import('./components/workspace/ReportsView'));
+const SettingsView = lazy(() =>
+  import('./components/workspace/SettingsView').then((m) => ({ default: m.SettingsView || m.default }))
+);
+
+function RouteLoadingFallback({ label = 'Loading SAKSHYA module...' }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fs-card rounded-2xl p-8 flex flex-col items-center justify-center gap-3 min-h-[260px] font-mono text-xs fs-text-muted"
+    >
+      <div
+        className="w-8 h-8 rounded-full border-2 border-t-transparent animate-spin"
+        style={{ borderColor: 'var(--fs-cyan)', borderTopColor: 'transparent' }}
+      />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 function extractInviteCodeFromInput(raw) {
   const val = String(raw || '').trim();
@@ -153,24 +176,29 @@ function ObserverAuthGate({ status, errorCode, errorMessage, onExchangeCode, onR
 }
 
 export default function App() {
-  // Check for mobile camera pairing, observer invite/role, or direct tab URL params
+  // Check for mobile camera pairing, observer invite/role, investigation, or direct tab URL params
   const urlParams = new URLSearchParams(window.location.search);
   const pairingToken = urlParams.get('token');
   const obsInviteParam = urlParams.get('obs');
   const initialTabParam = urlParams.get('tab');
+  const initialInvParam = urlParams.get('inv');
+  const initialFrameParam = urlParams.get('frame');
+  const parsedInitialFrame = initialFrameParam ? Number(initialFrameParam) : null;
   const roleParam = (urlParams.get('role') || urlParams.get('mode') || '').toLowerCase();
   const requestedObserver =
     roleParam === 'observer' || urlParams.get('observer') === '1' || Boolean(obsInviteParam);
 
   const [view, setView] = useState(
-    (initialTabParam || requestedObserver) && !pairingToken ? 'workspace' : 'landing'
+    (initialTabParam || initialInvParam || requestedObserver) && !pairingToken ? 'workspace' : 'landing'
   ); // 'landing' | 'workspace'
   const [activeTab, setActiveTab] = useState(
     initialTabParam === 'devices'
       ? 'multidevice'
-      : initialTabParam || (requestedObserver ? 'multidevice' : 'overview')
+      : initialTabParam || (requestedObserver ? 'multidevice' : initialInvParam ? 'upload' : 'overview')
   );
-  const [inspectFrameId, setInspectFrameId] = useState(null);
+  const [inspectFrameId, setInspectFrameId] = useState(
+    Number.isFinite(parsedInitialFrame) ? parsedInitialFrame : null
+  );
   const [replayTarget, setReplayTarget] = useState(null);
   const [selectedReportResult, setSelectedReportResult] = useState(null);
   const [toasts, setToasts] = useState([]);
@@ -360,7 +388,40 @@ export default function App() {
     authReady: Boolean(!pairingToken && authState.ready),
     authRole: isObserverMode ? 'observer' : 'host',
     onAuthRevoked: handleAuthRevoked,
+    initialInvestigationId: initialInvParam,
   });
+
+  // Synchronize URL query parameters cleanly for page refresh & deep-link recovery
+  useEffect(() => {
+    if (pairingToken) return;
+    try {
+      const url = new URL(window.location.href);
+      if (view === 'landing') {
+        url.searchParams.delete('tab');
+        url.searchParams.delete('frame');
+        if (state.activeInvestigationId) {
+          url.searchParams.set('inv', state.activeInvestigationId);
+        } else {
+          url.searchParams.delete('inv');
+        }
+      } else {
+        url.searchParams.set('tab', activeTab);
+        if (state.activeInvestigationId) {
+          url.searchParams.set('inv', state.activeInvestigationId);
+        } else {
+          url.searchParams.delete('inv');
+        }
+        if (inspectFrameId && activeTab === 'explorer') {
+          url.searchParams.set('frame', String(inspectFrameId));
+        } else {
+          url.searchParams.delete('frame');
+        }
+      }
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // Ignore history API errors
+    }
+  }, [pairingToken, view, activeTab, state.activeInvestigationId, inspectFrameId]);
 
   const dismissToast = useCallback((id) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -389,10 +450,21 @@ export default function App() {
     prevCheckpointCountRef.current = count;
   }, [state.checkpoints, view, pushToast]);
 
-  const handleLaunchDashboard = (tab = 'overview') => {
+  const handleLaunchDashboard = (tab = 'overview', investigationId = null) => {
+    if (investigationId) {
+      state.selectInvestigation(investigationId);
+    }
     setActiveTab(tab);
     setView('workspace');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSelectInvestigation = async (investigationId, { navigateToTab = null } = {}) => {
+    await state.selectInvestigation(investigationId);
+    if (navigateToTab) {
+      setActiveTab(navigateToTab);
+      setView('workspace');
+    }
   };
 
   const handleInspectFrame = (frameId) => {
@@ -402,11 +474,18 @@ export default function App() {
 
   const handleOpenReplay = (target = null) => {
     setReplayTarget(target);
+    if (target?.investigationId) {
+      state.selectInvestigation(target.investigationId);
+    }
     setActiveTab('replay');
   };
 
   const handleOpenVerificationReport = (historyItem) => {
     const details = historyItem?.details || historyItem;
+    const invId = details?.investigation_id || historyItem?.investigation_id || null;
+    if (invId) {
+      state.selectInvestigation(invId);
+    }
     setSelectedReportResult(details);
     setActiveTab('upload');
   };
@@ -502,12 +581,23 @@ export default function App() {
 
   if (pairingToken) {
     return (
-      <MobileCameraView
-        token={pairingToken}
-        onExit={() => {
-          window.location.href = window.location.pathname;
-        }}
-      />
+      <Suspense
+        fallback={
+          <div
+            className="min-h-screen flex items-center justify-center p-6 font-mono text-xs fs-text-muted"
+            style={{ backgroundColor: 'var(--fs-bg)' }}
+          >
+            Loading SAKSHYA Mobile Camera interface...
+          </div>
+        }
+      >
+        <MobileCameraView
+          token={pairingToken}
+          onExit={() => {
+            window.location.href = window.location.pathname;
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -544,18 +634,31 @@ export default function App() {
   return (
     <>
       {view === 'landing' ? (
-        <LandingPage
-          onLaunchDashboard={handleLaunchDashboard}
-          streamState={state.streamState}
-          latestFrame={state.latestFrame}
-          wsState={state.wsState}
-          publicKeyInfo={state.publicKeyInfo}
-          sources={state.sources}
-          devices={state.devices}
-          checkpoints={state.checkpoints}
-          verificationReport={state.verificationReport}
-          backendStatus={state.backendStatus}
-        />
+        <Suspense
+          fallback={
+            <div
+              className="min-h-screen flex items-center justify-center p-6 font-mono text-xs fs-text-muted"
+              style={{ backgroundColor: 'var(--fs-bg)' }}
+            >
+              Initializing SAKSHYA interface...
+            </div>
+          }
+        >
+          <LandingPage
+            onLaunchDashboard={handleLaunchDashboard}
+            streamState={state.streamState}
+            latestFrame={state.latestFrame}
+            wsState={state.wsState}
+            publicKeyInfo={state.publicKeyInfo}
+            sources={state.sources}
+            devices={state.devices}
+            checkpoints={state.checkpoints}
+            verificationReport={state.verificationReport}
+            backendStatus={state.backendStatus}
+            investigations={state.investigations}
+            activeInvestigation={state.activeInvestigation}
+          />
+        </Suspense>
       ) : (
         <WorkspaceShell
           activeTab={activeTab}
@@ -573,7 +676,12 @@ export default function App() {
           errorMessage={state.errorMessage}
           clearError={state.clearError}
           isObserverMode={isObserverMode}
+          investigations={state.investigations}
+          activeInvestigation={state.activeInvestigation}
+          activeInvestigationId={state.activeInvestigationId}
+          onSelectInvestigation={handleSelectInvestigation}
         >
+          <Suspense fallback={<RouteLoadingFallback />}>
           {activeTab === 'overview' && (
             <OverviewView
               streamState={state.streamState}
@@ -584,6 +692,9 @@ export default function App() {
               incidents={state.incidents}
               verificationReport={state.verificationReport}
               verificationHistory={state.verificationHistory}
+              investigations={state.investigations}
+              activeInvestigation={state.activeInvestigation}
+              onSelectInvestigation={handleSelectInvestigation}
               performanceHistory={state.performanceHistory}
               activityLogs={state.activityLogs}
               clearLogs={isObserverMode ? undefined : state.clearLogs}
@@ -628,6 +739,7 @@ export default function App() {
               onRefreshObservers={state.refreshObservers}
               readOnly={isObserverMode}
               onOpenFrameDetail={(frame) => handleInspectFrame(frame.frame_id)}
+              onOpenReplay={handleOpenReplay}
               onVerifyDevice={isObserverMode ? undefined : (deviceId) => state.verifyChain({ device_id: deviceId })}
               onVerifySource={isObserverMode ? undefined : state.verifySource}
               onVerifyChain={isObserverMode ? undefined : handleVerifyChain}
@@ -653,6 +765,8 @@ export default function App() {
               checkpoints={state.checkpoints}
               incidents={state.incidents}
               streamState={state.streamState}
+              activeInvestigation={state.activeInvestigation}
+              onSelectInvestigation={handleSelectInvestigation}
               initialTarget={replayTarget}
               onClearInitialTarget={() => setReplayTarget(null)}
               onOpenFrameDetail={(frame) => handleInspectFrame(frame.frame_id)}
@@ -687,6 +801,11 @@ export default function App() {
             <VideoAnalysisView
               uploadedVideos={state.uploadedVideos}
               trustedReferences={state.trustedReferences}
+              investigations={state.investigations}
+              activeInvestigation={state.activeInvestigation}
+              activeInvestigationId={state.activeInvestigationId}
+              onSelectInvestigation={handleSelectInvestigation}
+              onVerifyInvestigation={state.verifyActiveInvestigation}
               uploadProgress={state.uploadProgress}
               setUploadProgress={state.setUploadProgress}
               chainRecords={state.chainRecords}
@@ -709,6 +828,8 @@ export default function App() {
               checkpoints={state.checkpoints}
               incidents={state.incidents}
               sources={state.sources}
+              activeInvestigation={state.activeInvestigation}
+              onSelectInvestigation={handleSelectInvestigation}
               initialFrameId={inspectFrameId}
               onClearInitialFrame={() => setInspectFrameId(null)}
               onOpenReplay={handleOpenReplay}
@@ -735,6 +856,7 @@ export default function App() {
                   streamState={state.streamState}
                   tamperAlert={state.tamperAlert}
                   backendStatus={state.backendStatus}
+                  activeInvestigation={state.activeInvestigation}
                   onVerifyChain={isObserverMode ? undefined : handleVerifyChain}
                   onSelectFrame={(frame) => handleInspectFrame(frame.frame_id)}
                 />
@@ -746,6 +868,7 @@ export default function App() {
                 incidents={state.incidents}
                 sources={state.sources}
                 backendStatus={state.backendStatus}
+                activeInvestigation={state.activeInvestigation}
                 onOpenExplorer={handleInspectFrame}
               />
             </div>
@@ -759,6 +882,7 @@ export default function App() {
               incidents={state.incidents}
               chainRecords={state.chainRecords}
               backendStatus={state.backendStatus}
+              activeInvestigation={state.activeInvestigation}
               onRefresh={state.refreshCheckpoints}
               onInspectFrame={handleInspectFrame}
               readOnly={isObserverMode}
@@ -819,8 +943,13 @@ export default function App() {
           {activeTab === 'reports' && (
             <ReportsView
               verificationReport={state.verificationReport}
+              activeInvestigation={state.activeInvestigation}
+              investigations={state.investigations}
+              onSelectInvestigation={handleSelectInvestigation}
               onVerify={isObserverMode ? undefined : handleVerifyChain}
+              onNavigate={setActiveTab}
               isLoading={state.isLoading}
+              readOnly={isObserverMode}
             />
           )}
 
@@ -832,6 +961,7 @@ export default function App() {
               readOnly={isObserverMode}
             />
           )}
+          </Suspense>
         </WorkspaceShell>
       )}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

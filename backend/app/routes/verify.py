@@ -164,6 +164,7 @@ async def verify_chain_endpoint(
             checkpoints=[] if payload.device_id else checkpoints,
             public_key_pem=pub_id["public_key_pem"],
             public_key_fingerprint=pub_id["public_key_fingerprint"],
+            trusted_keys=pub_id.get("trusted_keys"),
             expected_session_id=active_sess if records else None,
             expected_sessions_by_device=device_sessions,
             device_id=payload.device_id,
@@ -178,6 +179,16 @@ async def verify_chain_endpoint(
             valid_records=report.valid_records,
             compromised_records=report.compromised_records,
         )
+    ctx.db.record_evidence_audit_event(
+        event_type="VERIFICATION_EVENT",
+        session_id=active_sess if not payload.source_id else (ctx.db.get_source_info(payload.source_id) or {}).get("session_id"),
+        actor="host",
+        summary=(
+            f"Verification run {report.verification_id}: {report.status.value} "
+            f"({report.valid_records}/{report.total_records} intact)."
+        ),
+        details={"verification_id": report.verification_id, "source_id": payload.source_id, "device_id": payload.device_id},
+    )
     created_incidents = persist_incidents_from_report(ctx, report)
 
     report_data = report.model_dump(mode="json")
@@ -189,6 +200,23 @@ async def verify_chain_endpoint(
     await ctx.ws.broadcast("integrity_update", ctx.capture.get_integrity_dict())
 
     if not report.is_valid:
+        telemetry = getattr(ctx, "telemetry", None)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="verification",
+                code="CHAIN_VERIFICATION_FAILED",
+                message=(
+                    f"Integrity verification failed ({report.status.value}): "
+                    f"{report.compromised_records} compromised record(s)."
+                ),
+                severity="WARNING",
+                counter="verification_failures",
+                details={
+                    "verification_id": report.verification_id,
+                    "source_id": payload.source_id,
+                    "first_compromised_frame_id": report.first_compromised_frame_id,
+                },
+            )
         alert_data = build_tamper_alert_payload(
             report_data,
             tamper_type=None,

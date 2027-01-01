@@ -464,6 +464,7 @@ export default function Interactive3DHashChain({
   streamState = null,
   tamperAlert = null,
   backendStatus = 'connected',
+  activeInvestigation = null,
   onVerifyChain,
   onSelectFrame,
 }) {
@@ -483,6 +484,7 @@ export default function Interactive3DHashChain({
   const [resetTrigger, setResetTrigger] = useState(0);
   const [zoomCommand, setZoomCommand] = useState(null);
   const [liveProcessingNode, setLiveProcessingNode] = useState(null);
+  const [recentCryptoEvent, setRecentCryptoEvent] = useState(null);
   const [verifying, setVerifying] = useState(false);
 
   const controlsRef = useRef(null);
@@ -540,11 +542,28 @@ export default function Interactive3DHashChain({
     const unsubStatus = socketService.subscribe('stream_status', (st) => {
       if (st?.status && st.status !== 'RUNNING') setLiveProcessingNode(null);
     });
+    const unsubVerified = socketService.subscribe(WS_EVENTS.VERIFICATION_RESULT, (res) => {
+      const ok = Boolean(res?.is_valid);
+      setRecentCryptoEvent({
+        label: ok
+          ? `Verified ${res?.valid_records ?? 0} link(s) via FS1-LINK`
+          : `Chain break detected at frame #${res?.first_compromised_frame_id ?? '?'}`,
+        tone: ok ? 'green' : 'red',
+      });
+    });
+    const unsubCp = socketService.subscribe(WS_EVENTS.CHECKPOINT_CREATED, (cp) => {
+      setRecentCryptoEvent({
+        label: `Ed25519 Checkpoint #${cp?.checkpoint_number ?? ''} anchored at frame #${cp?.end_frame_id ?? ''}`,
+        tone: 'blue',
+      });
+    });
     return () => {
       unsubCap();
       unsubSealed();
       unsubStopped();
       unsubStatus();
+      unsubVerified();
+      unsubCp();
     };
   }, []);
 
@@ -619,6 +638,14 @@ export default function Interactive3DHashChain({
     return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
   }, [sources, frames]);
 
+  useEffect(() => {
+    if (activeInvestigation?.session_id && frames.some((f) => f.session_id === activeInvestigation.session_id)) {
+      setSourceFilter('ACTIVE_INV');
+    } else if (!activeInvestigation) {
+      setSourceFilter((prev) => (prev === 'ACTIVE_INV' ? 'ALL' : prev));
+    }
+  }, [activeInvestigation?.investigation_id, frames.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Combine persisted frames + live processing marker cleanly, applying filters before windowing
   const mergedFrames = useMemo(() => {
     const base = !liveProcessingNode
@@ -632,7 +659,11 @@ export default function Interactive3DHashChain({
 
     return base.filter((f) => {
       const fid = Number(f.frame_id);
-      if (sourceFilter !== 'ALL') {
+      if (sourceFilter === 'ACTIVE_INV' && activeInvestigation?.session_id) {
+        if (f.session_id !== activeInvestigation.session_id && f.source_id !== activeInvestigation.source_id) {
+          return false;
+        }
+      } else if (sourceFilter !== 'ALL') {
         const srcId = f.source_id || f.device_id || 'dev_laptop_webcam';
         if (srcId !== sourceFilter) return false;
       }
@@ -962,6 +993,14 @@ export default function Interactive3DHashChain({
         description="Inspect live SHA-256 frame seals, FS1-LINK previous-chain links, signed Ed25519 checkpoint rings, and backend verification failures."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {recentCryptoEvent && (
+              <StatusIndicator
+                label={recentCryptoEvent.label}
+                tone={recentCryptoEvent.tone}
+                pulse={recentCryptoEvent.tone === 'red'}
+                size="xs"
+              />
+            )}
             <StatusIndicator
               label={frames.length === 0 ? 'PENDING' : overallChainTerm.status}
               tone={frames.length === 0 ? 'neutral' : overallChainTerm.tone}
@@ -1107,6 +1146,11 @@ export default function Interactive3DHashChain({
               onChange={(e) => setSourceFilter(e.target.value)}
               className="w-full fs-input"
             >
+              {activeInvestigation?.session_id && (
+                <option value="ACTIVE_INV">
+                  Active Investigation ({activeInvestigation.filename})
+                </option>
+              )}
               <option value="ALL">All Sources ({availableSources.length})</option>
               {availableSources.map((src) => (
                 <option key={src.id} value={src.id}>

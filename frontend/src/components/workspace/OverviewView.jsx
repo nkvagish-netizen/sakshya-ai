@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   Activity,
@@ -125,6 +125,9 @@ export function OverviewView({
   incidents = [],
   verificationReport = null,
   verificationHistory = [],
+  investigations = [],
+  activeInvestigation = null,
+  onSelectInvestigation = null,
   performanceHistory = [],
   activityLogs = [],
   clearLogs,
@@ -142,6 +145,7 @@ export function OverviewView({
   onVerifySource,
   onOpenVerificationReport,
 }) {
+  const [invFilter, setInvFilter] = useState('ALL');
   const reducedMotion = useReducedMotion();
 
   const isUnavailable = backendStatus === 'unavailable';
@@ -152,6 +156,32 @@ export function OverviewView({
   const incidentCount = Math.max(incidents?.length || 0, streamState.incidents_count || 0);
   const latestCheckpoint = checkpoints?.[checkpoints.length - 1] || null;
   const latestIncident = incidents?.[0] || null;
+
+  const investigationBreakdown = useMemo(() => {
+    const list = Array.isArray(investigations) ? investigations : [];
+    let active = 0;
+    let completed = 0;
+    let verified = 0;
+    let flagged = 0;
+    for (const inv of list) {
+      const pStatus = String(inv?.processing_status || '').toUpperCase();
+      const vStatus = String(inv?.verification_status || '').toUpperCase();
+      if (['PENDING', 'PROCESSING', 'RUNNING'].includes(pStatus)) active += 1;
+      if (pStatus === 'COMPLETED') completed += 1;
+      if (vStatus === 'VERIFIED') verified += 1;
+      if (['MODIFIED', 'MISSING', 'PROCESSING ERROR'].includes(vStatus)) flagged += 1;
+    }
+    const filtered = list.filter((inv) => {
+      if (invFilter === 'ALL') return true;
+      const pStatus = String(inv?.processing_status || '').toUpperCase();
+      const vStatus = String(inv?.verification_status || '').toUpperCase();
+      if (invFilter === 'ACTIVE') return ['PENDING', 'PROCESSING', 'RUNNING'].includes(pStatus);
+      if (invFilter === 'VERIFIED') return vStatus === 'VERIFIED';
+      if (invFilter === 'FLAGGED') return ['MODIFIED', 'MISSING', 'PROCESSING ERROR'].includes(vStatus);
+      return true;
+    });
+    return { total: list.length, active, completed, verified, flagged, filtered };
+  }, [investigations, invFilter]);
 
   // Merge active streaming/connected sources and registered/paired devices cleanly
   const mergedSources = useMemo(() => {
@@ -229,12 +259,20 @@ export function OverviewView({
 
   const verdictBadge = (verdict) => {
     if (verdict === 'INTEGRITY_VERIFIED') {
-      return { label: 'INTEGRITY VERIFIED', tone: 'green', Icon: ShieldCheck };
+      return { label: 'VERIFIED', tone: 'green', Icon: ShieldCheck };
     }
     if (verdict === 'TAMPERING_DETECTED') {
-      return { label: 'TAMPERING DETECTED', tone: 'red', Icon: ShieldAlert };
+      return { label: 'MODIFIED', tone: 'red', Icon: ShieldAlert };
     }
-    return { label: 'AUTHENTICITY UNVERIFIED', tone: 'amber', Icon: HelpCircle };
+    return { label: 'UNVERIFIABLE', tone: 'amber', Icon: HelpCircle };
+  };
+
+  const statusTone = (st) => {
+    if (st === 'VERIFIED') return 'green';
+    if (st === 'MODIFIED') return 'red';
+    if (st === 'MISSING') return 'amber';
+    if (st === 'PROCESSING ERROR') return 'red';
+    return 'amber';
   };
 
   const quickActions = [
@@ -453,10 +491,7 @@ export function OverviewView({
                   type="button"
                   onClick={onVerifyChain}
                   disabled={isUnavailable || isLoading}
-                  className="px-3.5 py-1.5 rounded-xl font-mono font-bold text-xs inline-flex items-center gap-1.5 transition-all hover:brightness-110 disabled:opacity-45 text-white dark:text-[#0B0D12]"
-                  style={{
-                    backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
-                  }}
+                  className="fs-btn-primary py-1.5 px-3.5 min-h-[34px]"
                 >
                   <RotateCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
                   <span>{isLoading ? 'Verifying...' : 'Run Verify'}</span>
@@ -689,10 +724,7 @@ export function OverviewView({
                 <button
                   type="button"
                   onClick={() => onNavigate('multidevice')}
-                  className="px-4 py-2 rounded-xl font-mono font-bold text-xs text-white dark:text-[#0B0D12]"
-                  style={{
-                    backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
-                  }}
+                  className="fs-btn-primary"
                 >
                   Pair Mobile Camera
                 </button>
@@ -827,6 +859,160 @@ export function OverviewView({
         incidents={incidents}
         fps={streamState?.status === 'RUNNING' ? streamState?.fps : null}
       />
+
+      {/* PERSISTED FORENSIC INVESTIGATIONS WORKFLOW TABLE */}
+      <DashboardPanel
+        title={`Persisted Forensic Investigations (${investigationBreakdown.total})`}
+        subtitle="End-to-end persisted evidence records with file SHA-256 fingerprints, checkpoint links & honest 5-state verification"
+        icon={FileSearch}
+        padding="none"
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {investigationBreakdown.total > 0 && (
+              <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]" role="group" aria-label="Filter investigations by status">
+                {[
+                  { id: 'ALL', label: `All (${investigationBreakdown.total})` },
+                  { id: 'ACTIVE', label: `Active (${investigationBreakdown.active})` },
+                  { id: 'VERIFIED', label: `Verified (${investigationBreakdown.verified})` },
+                  { id: 'FLAGGED', label: `Flagged (${investigationBreakdown.flagged})` },
+                ].map((tab) => {
+                  const selected = invFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setInvFilter(tab.id)}
+                      className="px-2.5 py-1 rounded-lg border transition-colors font-semibold"
+                      style={{
+                        backgroundColor: selected ? 'var(--fs-accent-soft)' : 'var(--fs-surface-2)',
+                        borderColor: selected ? 'var(--fs-cyan)' : 'var(--fs-border)',
+                        color: selected ? 'var(--fs-cyan)' : 'var(--fs-text-muted)',
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('upload')}
+              className="text-xs font-mono font-semibold hover:underline"
+              style={{ color: 'var(--fs-cyan)' }}
+            >
+              New Video Ingestion →
+            </button>
+          </div>
+        }
+      >
+        {!investigations || investigations.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              compact
+              icon={FileSearch}
+              title="No Persisted Investigations Yet"
+              description="Upload an MP4, MOV, AVI, MKV, or WebM file in Video Analysis to start a tracked forensic investigation."
+            />
+          </div>
+        ) : investigationBreakdown.filtered.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              compact
+              icon={FileSearch}
+              title={`No ${invFilter.toLowerCase()} investigations found`}
+              description="Switch investigation filter tabs above to view other records in the vault."
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left font-mono text-xs">
+              <thead className="fs-page-alt text-[10px] uppercase fs-text-subtle border-b fs-divider">
+                <tr>
+                  <th className="py-3 px-4">Investigation / File</th>
+                  <th className="py-3 px-4 hidden md:table-cell">SHA-256 Fingerprint</th>
+                  <th className="py-3 px-4">Pipeline</th>
+                  <th className="py-3 px-4 hidden sm:table-cell">Evidence</th>
+                  <th className="py-3 px-4">Verification Result</th>
+                  <th className="py-3 px-4 text-right">Workflow Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y fs-divider">
+                {investigationBreakdown.filtered.slice(0, 10).map((inv) => {
+                  const isActive = activeInvestigation?.investigation_id === inv.investigation_id;
+                  return (
+                    <tr
+                      key={inv.investigation_id}
+                      className="hover:bg-white/[0.02] transition-colors"
+                      style={{ backgroundColor: isActive ? 'var(--fs-accent-soft)' : undefined }}
+                    >
+                      <td className="py-3 px-4 max-w-[230px]">
+                        <div className="font-semibold truncate" title={inv.filename}>
+                          {inv.filename}
+                        </div>
+                        <div className="text-[10px] fs-text-subtle truncate">
+                          {inv.investigation_id} · {((inv.file_size_bytes || 0) / (1024 * 1024)).toFixed(2)} MB
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 fs-text-muted text-[11px] hidden md:table-cell" title={inv.file_fingerprint || ''}>
+                        {inv.file_fingerprint ? `${inv.file_fingerprint.slice(0, 16)}...` : '—'}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span className="text-[11px] font-bold">{inv.processing_status}</span>
+                        <div className="text-[10px] fs-text-subtle">{Math.round(inv.progress_percent || 0)}%</div>
+                      </td>
+                      <td className="py-3 px-4 hidden sm:table-cell">
+                        <div>{inv.frame_count ?? 0} frames</div>
+                        <div className="text-[10px] fs-text-subtle">{inv.checkpoints_count ?? 0} checkpoints</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <StatusIndicator
+                          size="xs"
+                          label={inv.verification_status || 'UNVERIFIABLE'}
+                          tone={statusTone(inv.verification_status)}
+                        />
+                        {inv.failure_reason && inv.verification_status !== 'VERIFIED' && (
+                          <div
+                            className="text-[10px] fs-text-muted max-w-[200px] truncate mt-0.5"
+                            title={inv.failure_reason}
+                          >
+                            {inv.failure_reason}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onSelectInvestigation?.(inv.investigation_id, { navigateToTab: 'upload' })}
+                          className="px-2.5 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[11px] font-semibold"
+                          style={{ color: 'var(--fs-cyan)' }}
+                        >
+                          Analysis
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSelectInvestigation?.(inv.investigation_id, { navigateToTab: 'explorer' })}
+                          className="px-2.5 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[11px] font-semibold"
+                        >
+                          Frames
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSelectInvestigation?.(inv.investigation_id, { navigateToTab: 'replay' })}
+                          className="px-2.5 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[11px] font-semibold"
+                        >
+                          Replay
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </DashboardPanel>
 
       {/* RECENT UPLOADED VIDEO VERIFICATIONS TABLE */}
       <DashboardPanel

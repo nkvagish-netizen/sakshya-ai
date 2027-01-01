@@ -87,6 +87,19 @@ async def verify_single_source(
     report_data = report.model_dump(mode="json")
 
     if not report.is_valid:
+        telemetry = getattr(ctx, "telemetry", None)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="verification",
+                code="SOURCE_VERIFICATION_FAILED",
+                message=f"Source '{source_id}' verification failed ({report.status.value}).",
+                severity="WARNING",
+                counter="verification_failures",
+                details={
+                    "source_id": source_id,
+                    "first_compromised_frame_id": report.first_compromised_frame_id,
+                },
+            )
         created_incs = persist_incidents_from_report(ctx, report)
         for inc in created_incs:
             await ctx.ws.broadcast("incident_created", {**inc, "source_id": source_id, "device_id": info.get("device_id") if info else None})

@@ -25,6 +25,7 @@ export function HashChainExplorer({
   incidents = [],
   sources = [],
   backendStatus = 'connected',
+  activeInvestigation = null,
   onOpenExplorer = null,
 }) {
   const [selectedRecordId, setSelectedRecordId] = useState(null);
@@ -79,8 +80,16 @@ export function HashChainExplorer({
   }, [sources, chainRecords]);
 
   const filteredRecords = useMemo(() => {
+    const scopeByInv = Boolean(
+      activeInvestigation?.session_id &&
+        sourceFilter === 'ALL' &&
+        (chainRecords || []).some((r) => r.session_id === activeInvestigation.session_id)
+    );
     return (chainRecords || []).filter((rec) => {
       const fid = Number(rec.frame_id);
+      if (scopeByInv && rec.session_id !== activeInvestigation.session_id) {
+        return false;
+      }
       const viol = violationMap.get(fid) || null;
       const status = normalizeCryptoStatus({
         backendStatus,
@@ -168,6 +177,7 @@ export function HashChainExplorer({
             <Search className="w-3.5 h-3.5 fs-text-subtle absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
+              aria-label="Search hash chain records by hash, dHash, sequence, or frame ID"
               placeholder="Search hash, dHash, seq, or frame #..."
               value={searchTerm}
               onChange={(e) => {
@@ -197,7 +207,7 @@ export function HashChainExplorer({
             </select>
           </div>
 
-          <div className="md:col-span-3 flex flex-wrap items-center gap-1">
+          <div className="md:col-span-3 flex flex-wrap items-center gap-1" role="group" aria-label="Filter ledger by integrity status">
             {[
               { id: 'ALL', label: 'All' },
               { id: 'VERIFIED', label: 'VERIFIED' },
@@ -209,6 +219,7 @@ export function HashChainExplorer({
                 <button
                   type="button"
                   key={mode.id}
+                  aria-pressed={active}
                   onClick={() => {
                     setFilterMode(mode.id);
                     setPage(1);
@@ -279,34 +290,48 @@ export function HashChainExplorer({
                   violation: viol,
                 });
                 const prevRec = index > 0 ? pageItems[index - 1] : null;
-                const linkBroken = Boolean(hasFailure && prevRec && rec.previous_hash !== prevRec.chain_hash);
+                const linkBroken = Boolean(
+                  hasFailure &&
+                    prevRec &&
+                    (rec.previous_hash !== prevRec.chain_hash || Number(rec.frame_id) !== Number(prevRec.frame_id) + 1)
+                );
                 const isSelected = Number(selectedRecordId) === fid;
                 const isGenesis = Number(rec.sequence_index) === 0;
 
                 return (
                   <React.Fragment key={`${rec.sequence_index}-${fid}`}>
                     {index > 0 && (
-                      <div className="flex items-center px-0.5">
-                        <div
-                          className="h-0.5 w-6"
-                          style={{
-                            backgroundColor: linkBroken
-                              ? 'var(--fs-red)'
-                              : statusMeta.status === 'PENDING'
-                              ? 'var(--fs-amber)'
-                              : 'var(--fs-cyan)',
-                          }}
-                        />
-                        <ArrowRight
-                          className="w-3.5 h-3.5 -ml-1"
-                          style={{
-                            color: linkBroken
-                              ? 'var(--fs-red)'
-                              : statusMeta.status === 'PENDING'
-                              ? 'var(--fs-amber)'
-                              : 'var(--fs-cyan)',
-                          }}
-                        />
+                      <div className="flex flex-col items-center px-0.5 shrink-0">
+                        <div className="flex items-center">
+                          <div
+                            className="h-0.5 w-6"
+                            style={{
+                              backgroundColor: linkBroken
+                                ? 'var(--fs-red)'
+                                : statusMeta.status === 'PENDING'
+                                ? 'var(--fs-amber)'
+                                : 'var(--fs-cyan)',
+                            }}
+                          />
+                          <ArrowRight
+                            className="w-3.5 h-3.5 -ml-1"
+                            style={{
+                              color: linkBroken
+                                ? 'var(--fs-red)'
+                                : statusMeta.status === 'PENDING'
+                                ? 'var(--fs-amber)'
+                                : 'var(--fs-cyan)',
+                            }}
+                          />
+                        </div>
+                        {linkBroken && (
+                          <span
+                            className="text-[8px] font-mono font-bold uppercase tracking-wider mt-0.5"
+                            style={{ color: 'var(--fs-red)' }}
+                          >
+                            BREAK
+                          </span>
+                        )}
                       </div>
                     )}
 

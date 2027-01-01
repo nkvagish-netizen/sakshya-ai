@@ -14,17 +14,23 @@ from pathlib import Path
 from typing import Any, Optional
 
 import cv2
+import numpy as np
 
-from app.config import CHECKPOINT_INTERVAL, DEFAULT_ENCODING, UPLOADS_DIR
+from app.config import CHECKPOINT_INTERVAL, DEFAULT_ENCODING, GENESIS_HASH, UPLOADS_DIR
 from app.database.db import IntegrityDatabase
 from app.models.schemas import (
     AlertSeverity,
     AnalyzeVideoMode,
     APIError,
     AssessmentCategory,
+    ProcessingStatus,
     VerificationVerdict,
 )
-from app.security.verification import verify_chain
+from app.security.verification import (
+    classify_frame_result_states,
+    classify_verification_state,
+    verify_chain,
+)
 from app.services.hashing import (
     compute_dhash,
     compute_frame_hash,
@@ -39,6 +45,93 @@ ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 BATCH_WRITE_SIZE = 8
 THUMB_MAX_WIDTH = 320
 THUMB_JPEG_QUALITY = 72
+
+_ISO_BMFF_BOXES = {b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot", b"uuid"}
+
+
+def validate_video_magic_bytes(header: bytes, declared_ext: str) -> str:
+    """Validate uploaded video header magic bytes instead of trusting file extension alone."""
+    ext = (declared_ext or "").lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise APIError(
+            400,
+            "UNSUPPORTED_VIDEO_FORMAT",
+            f"Unsupported video format '{ext}'. Supported: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}.",
+        )
+    if len(header) < 12:
+        raise APIError(
+            400,
+            "INVALID_VIDEO_CONTENT",
+            "Uploaded file is too small or truncated to be a valid video container.",
+        )
+
+    if ext == ".avi":
+        if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+            return "avi/riff"
+        raise APIError(
+            400,
+            "INVALID_VIDEO_CONTENT",
+            "File content does not match AVI RIFF container signature (possible extension spoofing or corruption).",
+        )
+
+    if ext in (".mp4", ".mov"):
+        box_type = header[4:8]
+        if box_type in _ISO_BMFF_BOXES:
+            return "mov/qtbmff" if ext == ".mov" else "mp4/isobmff"
+        raise APIError(
+            400,
+            "INVALID_VIDEO_CONTENT",
+            f"File content does not match {ext.upper()} container header signature (possible renamed or non-video file).",
+        )
+
+    if ext in (".mkv", ".webm"):
+        if header.startswith(b"\x1a\x45\xdf\xa3"):
+            return "ebml/webm" if ext == ".webm" else "ebml/matroska"
+        raise APIError(
+            400,
+            "INVALID_VIDEO_CONTENT",
+            f"File content does not match {ext.upper()} EBML header signature.",
+        )
+
+    return "video/unknown"
+
+
+PIPELINE_STAGE_DEFS = [
+    ("file_validation", "File Validation"),
+    ("metadata_extraction", "Metadata Extraction"),
+    ("frame_extraction", "Frame Extraction"),
+    ("frame_fingerprinting", "Frame Fingerprinting"),
+    ("hash_chain_generation", "Hash-Chain Generation"),
+    ("checkpoint_creation", "Checkpoint Creation"),
+    ("integrity_verification", "Integrity Verification"),
+    ("analysis_completion", "Analysis Completion"),
+]
+
+
+def _build_pipeline_stages(
+    active_stage: str,
+    *,
+    completed: bool = False,
+    error: bool = False,
+    skipped: Optional[set[str]] = None,
+) -> list[dict[str, str]]:
+    skipped_set = skipped or set()
+    reached = False
+    items: list[dict[str, str]] = []
+    for sid, label in PIPELINE_STAGE_DEFS:
+        if sid in skipped_set and completed:
+            st = "skipped"
+        elif completed:
+            st = "done"
+        elif sid == active_stage:
+            st = "error" if error else "active"
+            reached = True
+        elif not reached:
+            st = "skipped" if sid in skipped_set else "done"
+        else:
+            st = "pending"
+        items.append({"id": sid, "label": label, "status": st})
+    return items
 
 
 def make_thumbnail_bytes(
@@ -176,16 +269,27 @@ class VideoUploadManager:
         signer: Any,
         *,
         uploads_dir: Path | str = UPLOADS_DIR,
+        telemetry: Optional[Any] = None,
     ) -> None:
         self._db = db
         self._ws = ws_manager
         self._signer = signer
+        self._telemetry = telemetry
         self.uploads_dir = Path(uploads_dir)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        # Sweep orphaned partial uploads left behind by aborted requests or crashes.
+        for orphan in list(self.uploads_dir.glob("*.part")) + list(self.uploads_dir.glob(".*.part")):
+            try:
+                orphan.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}  # keyed by upload_id (latest job)
         self._jobs_by_id: dict[str, dict[str, Any]] = {}  # keyed by job_id
         self._cancel_events: dict[str, threading.Event] = {}
+
+    def set_telemetry(self, telemetry: Any) -> None:
+        self._telemetry = telemetry
 
     def register_saved_upload(
         self,
@@ -195,8 +299,12 @@ class VideoUploadManager:
         file_path: Path,
         file_size_bytes: int,
         file_sha256: str,
+        container_format: Optional[str] = None,
+        duplicate_of: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         meta = probe_video_file(file_path)
+        now = utc_now_iso()
+        inv_id = f"inv_{uuid.uuid4().hex[:12]}"
         video_record = {
             "upload_id": upload_id,
             "filename": filename,
@@ -208,10 +316,42 @@ class VideoUploadManager:
             "width": meta["width"],
             "height": meta["height"],
             "file_sha256": file_sha256,
-            "uploaded_at": utc_now_iso(),
+            "uploaded_at": now,
             "session_id": None,
+            "investigation_id": inv_id,
         }
-        return self._db.save_uploaded_video(video_record)
+        saved = self._db.save_uploaded_video(video_record)
+        stages_init = _build_pipeline_stages("metadata_extraction")
+        self._db.upsert_investigation(
+            {
+                "investigation_id": inv_id,
+                "upload_id": upload_id,
+                "filename": filename,
+                "file_fingerprint": file_sha256,
+                "file_size_bytes": file_size_bytes,
+                "media_metadata": {
+                    **meta,
+                    "container_format": container_format or Path(filename).suffix.lower().lstrip("."),
+                    "duplicate_of_upload_id": duplicate_of.get("upload_id") if duplicate_of else None,
+                },
+                "created_at": now,
+                "updated_at": now,
+                "processing_status": ProcessingStatus.UPLOADED.value,
+                "current_stage": "metadata_extraction",
+                "pipeline_stages": stages_init,
+                "progress_percent": 15.0,
+                "frame_count": 0,
+                "verified_frames": 0,
+                "affected_frames": 0,
+                "verification_status": "UNVERIFIABLE",
+                "failure_reason": "Uploaded container verified; awaiting cryptographic analysis or baseline creation.",
+            }
+        )
+        return {
+            **saved,
+            "investigation_id": inv_id,
+            "pipeline_stages": stages_init,
+        }
 
     # ------------------------------------------------------------------
     # Unified Guided Video Analysis Job (Verify / Baseline / Inspect)
@@ -223,10 +363,11 @@ class VideoUploadManager:
         *,
         mode: str = AnalyzeVideoMode.VERIFY_REFERENCE.value,
         reference_id: Optional[str] = None,
+        investigation_id: Optional[str] = None,
         extract_fps: float = 2.0,
         max_frames: int = 40,
         jpeg_quality: int = 85,
-        reset_existing: bool = True,
+        reset_existing: bool = False,
     ) -> dict[str, Any]:
         video = self._db.get_uploaded_video(upload_id)
         if video is None:
@@ -242,6 +383,17 @@ class VideoUploadManager:
                 code="VIDEO_FILE_MISSING",
                 message=f"Stored video file for '{upload_id}' is missing from disk.",
             )
+
+        existing_inv = (
+            self._db.get_investigation(investigation_id)
+            if investigation_id
+            else self._db.get_investigation_by_upload(upload_id)
+        )
+        resolved_inv_id = (
+            (existing_inv["investigation_id"] if existing_inv else None)
+            or video.get("investigation_id")
+            or f"inv_{uuid.uuid4().hex[:12]}"
+        )
 
         with self._lock:
             existing_job = self._jobs.get(upload_id)
@@ -259,19 +411,24 @@ class VideoUploadManager:
             now_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             job_id = f"job_{now_tag}_{uuid.uuid4().hex[:6]}"
             session_id = f"ref_{now_tag}_{uuid.uuid4().hex[:6]}"
+            p_stages = _build_pipeline_stages("metadata_extraction")
             job_state = {
                 "job_id": job_id,
+                "investigation_id": resolved_inv_id,
                 "upload_id": upload_id,
                 "filename": video["filename"],
                 "session_id": session_id,
                 "mode": mode,
                 "status": "RUNNING",
+                "processing_status": ProcessingStatus.PROCESSING.value,
                 "stage": "decode",
                 "stages": _build_stages("decode"),
-                "message": "Decoding container and initializing OpenCV stream...",
+                "pipeline_stage": "metadata_extraction",
+                "pipeline_stages": p_stages,
+                "message": "Validating container and extracting video stream metadata...",
                 "extracted_frames": 0,
                 "target_frames": int(max_frames),
-                "percent": 5.0,
+                "percent": 10.0,
                 "checkpoints_created": 0,
                 "result": None,
                 "error": None,
@@ -281,11 +438,36 @@ class VideoUploadManager:
             self._jobs[upload_id] = job_state
             self._jobs_by_id[job_id] = job_state
 
+        self._db.upsert_investigation(
+            {
+                "investigation_id": resolved_inv_id,
+                "upload_id": upload_id,
+                "latest_job_id": job_id,
+                "reference_id": reference_id,
+                "filename": video["filename"],
+                "file_fingerprint": video["file_sha256"],
+                "file_size_bytes": video["file_size_bytes"],
+                "media_metadata": {
+                    "duration_sec": video["duration_sec"],
+                    "fps": video["fps"],
+                    "total_frames": video["total_frames"],
+                    "width": video["width"],
+                    "height": video["height"],
+                },
+                "processing_status": ProcessingStatus.PROCESSING.value,
+                "current_stage": "metadata_extraction",
+                "pipeline_stages": p_stages,
+                "progress_percent": 10.0,
+                "mode": mode,
+            }
+        )
+
         t = threading.Thread(
             target=self._analysis_worker,
-            name=f"FrameSealAnalyze-{job_id}",
+            name=f"SAKSHYAAnalyze-{job_id}",
             kwargs={
                 "job_id": job_id,
+                "investigation_id": resolved_inv_id,
                 "upload_id": upload_id,
                 "session_id": session_id,
                 "video": video,
@@ -324,22 +506,55 @@ class VideoUploadManager:
     def get_progress(self, upload_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(upload_id)
-            if job is None:
-                return {
-                    "job_id": None,
-                    "upload_id": upload_id,
-                    "status": "IDLE",
-                    "stage": "upload",
-                    "stages": _build_stages("upload"),
-                    "message": "Ready to analyze",
-                    "extracted_frames": 0,
-                    "target_frames": 0,
-                    "percent": 0.0,
-                    "checkpoints_created": 0,
-                    "result": None,
-                    "error": None,
-                }
-            return dict(job)
+            if job is not None:
+                return dict(job)
+        inv = self._db.get_investigation_by_upload(upload_id)
+        if inv is not None:
+            return {
+                "job_id": inv.get("latest_job_id"),
+                "investigation_id": inv["investigation_id"],
+                "upload_id": upload_id,
+                "status": (
+                    "COMPLETED"
+                    if inv.get("processing_status") == ProcessingStatus.COMPLETED.value
+                    else (
+                        "ERROR"
+                        if inv.get("processing_status") == ProcessingStatus.FAILED.value
+                        else "IDLE"
+                    )
+                ),
+                "processing_status": inv.get("processing_status"),
+                "stage": "complete" if inv.get("processing_status") == ProcessingStatus.COMPLETED.value else "upload",
+                "stages": _build_stages("complete", completed=True)
+                if inv.get("processing_status") == ProcessingStatus.COMPLETED.value
+                else _build_stages("upload"),
+                "pipeline_stage": inv.get("current_stage"),
+                "pipeline_stages": inv.get("pipeline_stages") or _build_pipeline_stages("file_validation"),
+                "message": inv.get("failure_reason") or "Investigation record persisted",
+                "extracted_frames": inv.get("frame_count", 0),
+                "target_frames": inv.get("frame_count", 0),
+                "percent": inv.get("progress_percent", 0.0),
+                "checkpoints_created": inv.get("checkpoints_count", 0),
+                "result": None,
+                "error": inv.get("failure_reason") if inv.get("processing_status") == ProcessingStatus.FAILED.value else None,
+            }
+        return {
+            "job_id": None,
+            "investigation_id": None,
+            "upload_id": upload_id,
+            "status": "IDLE",
+            "stage": "upload",
+            "stages": _build_stages("upload"),
+            "pipeline_stage": "file_validation",
+            "pipeline_stages": _build_pipeline_stages("file_validation"),
+            "message": "Ready to analyze",
+            "extracted_frames": 0,
+            "target_frames": 0,
+            "percent": 0.0,
+            "checkpoints_created": 0,
+            "result": None,
+            "error": None,
+        }
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -349,14 +564,23 @@ class VideoUploadManager:
         # Fallback to persisted history if server restarted or job is older
         hist = self._db.get_verification_history_item(job_id)
         if hist is not None:
+            inv = (
+                self._db.get_investigation(hist["investigation_id"])
+                if hist.get("investigation_id")
+                else self._db.get_investigation_by_upload(hist["upload_id"]) if hist.get("upload_id") else None
+            )
             return {
                 "job_id": hist["job_id"],
+                "investigation_id": hist.get("investigation_id") or (inv.get("investigation_id") if inv else None),
                 "upload_id": hist["upload_id"],
                 "filename": hist["filename"],
                 "mode": hist["mode"],
                 "status": "COMPLETED",
+                "processing_status": ProcessingStatus.COMPLETED.value,
                 "stage": "complete",
                 "stages": _build_stages("complete", completed=True),
+                "pipeline_stage": "analysis_completion",
+                "pipeline_stages": (inv.get("pipeline_stages") if inv else None) or _build_pipeline_stages("analysis_completion", completed=True),
                 "message": "Verification completed",
                 "extracted_frames": hist["total_frames"],
                 "target_frames": hist["total_frames"],
@@ -375,15 +599,59 @@ class VideoUploadManager:
                 ev.set()
             if job is not None and job["status"] == "RUNNING":
                 job["status"] = "CANCELLED"
+                job["processing_status"] = ProcessingStatus.CANCELLED.value
                 job["message"] = "Processing cancelled by user."
                 job["finished_at"] = utc_now_iso()
-            return dict(job) if job else {"upload_id": upload_id, "status": "IDLE"}
+            snap = dict(job) if job else None
+        if snap and snap.get("investigation_id"):
+            self._db.upsert_investigation(
+                {
+                    "investigation_id": snap["investigation_id"],
+                    "processing_status": ProcessingStatus.CANCELLED.value,
+                    "verification_status": "UNVERIFIABLE",
+                    "failure_reason": "Processing cancelled before analysis completion.",
+                }
+            )
+        return snap if snap else {"upload_id": upload_id, "status": "IDLE"}
 
     def _emit_job_progress(self, upload_id: str, **updates: Any) -> dict[str, Any]:
         with self._lock:
             job = self._jobs[upload_id]
+            prev_stage = job.get("pipeline_stage")
+            prev_status = job.get("status")
             job.update(updates)
             snapshot = dict(job)
+        inv_id = snapshot.get("investigation_id")
+        should_persist = bool(
+            inv_id
+            and (
+                snapshot.get("status") != prev_status
+                or snapshot.get("pipeline_stage") != prev_stage
+                or snapshot.get("status") in ("COMPLETED", "ERROR", "CANCELLED")
+            )
+        )
+        if should_persist:
+            p_status = snapshot.get("processing_status") or (
+                ProcessingStatus.COMPLETED.value
+                if snapshot.get("status") == "COMPLETED"
+                else (
+                    ProcessingStatus.FAILED.value
+                    if snapshot.get("status") == "ERROR"
+                    else ProcessingStatus.PROCESSING.value
+                )
+            )
+            self._db.upsert_investigation(
+                {
+                    "investigation_id": inv_id,
+                    "latest_job_id": snapshot.get("job_id"),
+                    "processing_status": p_status,
+                    "current_stage": snapshot.get("pipeline_stage") or "frame_extraction",
+                    "pipeline_stages": snapshot.get("pipeline_stages") or [],
+                    "progress_percent": float(snapshot.get("percent") or 0.0),
+                    "frame_count": int(snapshot.get("extracted_frames") or 0),
+                    "failure_reason": snapshot.get("error") if p_status == ProcessingStatus.FAILED.value else None,
+                }
+            )
         self._ws.broadcast_threadsafe("upload_progress", snapshot)
         self._ws.broadcast_threadsafe("processing_progress", snapshot)
         return snapshot
@@ -487,6 +755,7 @@ class VideoUploadManager:
         self,
         *,
         job_id: str,
+        investigation_id: str,
         upload_id: str,
         session_id: str,
         video: dict[str, Any],
@@ -515,8 +784,10 @@ class VideoUploadManager:
                     upload_id,
                     stage="decode",
                     stages=_build_stages("decode"),
-                    percent=10.0,
-                    message="Decoding video container and reading stream properties...",
+                    pipeline_stage="frame_extraction",
+                    pipeline_stages=_build_pipeline_stages("frame_extraction"),
+                    percent=12.0,
+                    message="Decoding container metadata and starting frame extraction...",
                 )
 
                 pending_batch: list[tuple[bytes, str, Optional[bytes]]] = []
@@ -542,17 +813,20 @@ class VideoUploadManager:
                         checkpoints_created += 1
                         self._ws.broadcast_threadsafe("checkpoint_signed", cp)
                     self._ws.broadcast_threadsafe("integrity_update", summary)
-                    pct = round(min(80.0, 15.0 + (cur_extracted / max(1, est_target)) * 65.0), 1)
+                    pct = round(min(78.0, 18.0 + (cur_extracted / max(1, est_target)) * 60.0), 1)
                     cur_stage = "hash" if cur_extracted >= est_target else "extract"
+                    p_stage = "frame_fingerprinting" if cur_extracted >= est_target else "frame_extraction"
                     self._emit_job_progress(
                         upload_id,
                         stage=cur_stage,
                         stages=_build_stages(cur_stage),
+                        pipeline_stage=p_stage,
+                        pipeline_stages=_build_pipeline_stages(p_stage),
                         extracted_frames=cur_extracted,
                         target_frames=est_target,
                         checkpoints_created=checkpoints_created,
                         percent=pct,
-                        message=f"Extracting & hashing frame {cur_extracted} of {est_target} — {int(round(pct))}%",
+                        message=f"Extracting & fingerprinting frame {cur_extracted} of {est_target} — {int(round(pct))}%",
                     )
 
                 def _on_baseline_frame(
@@ -587,6 +861,7 @@ class VideoUploadManager:
                     self._emit_job_progress(
                         upload_id,
                         status="CANCELLED",
+                        processing_status=ProcessingStatus.CANCELLED.value,
                         message="Extraction cancelled by user.",
                         finished_at=utc_now_iso(),
                     )
@@ -594,22 +869,38 @@ class VideoUploadManager:
 
                 self._db.update_uploaded_video_session(upload_id, session_id)
 
-                # Stage: Chain construction
+                # Stage 5: Hash-chain generation
                 self._emit_job_progress(
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
-                    percent=88.0,
+                    pipeline_stage="hash_chain_generation",
+                    pipeline_stages=_build_pipeline_stages("hash_chain_generation"),
+                    percent=83.0,
                     target_frames=extracted,
-                    message="Constructing FS1-LINK hash chain & signing Ed25519 checkpoints...",
+                    message="Generating deterministic FS1-LINK hash chain...",
                 )
 
-                # Stage: Verification
+                # Stage 6: Checkpoint creation
+                self._emit_job_progress(
+                    upload_id,
+                    stage="chain",
+                    stages=_build_stages("chain"),
+                    pipeline_stage="checkpoint_creation",
+                    pipeline_stages=_build_pipeline_stages("checkpoint_creation"),
+                    percent=90.0,
+                    target_frames=extracted,
+                    message=f"Recording {checkpoints_created} Ed25519 signed checkpoint(s)...",
+                )
+
+                # Stage 7: Integrity verification
                 self._emit_job_progress(
                     upload_id,
                     stage="verify",
                     stages=_build_stages("verify"),
-                    percent=95.0,
+                    pipeline_stage="integrity_verification",
+                    pipeline_stages=_build_pipeline_stages("integrity_verification"),
+                    percent=96.0,
                     target_frames=extracted,
                     message="Verifying constructed SHA-256 hash chain & Ed25519 checkpoints...",
                 )
@@ -622,6 +913,11 @@ class VideoUploadManager:
                     str(upload_recs[0]["device_id"])
                     if upload_recs and upload_recs[0].get("device_id")
                     else None
+                )
+                upload_source_id = (
+                    str(upload_recs[0]["source_id"])
+                    if upload_recs and upload_recs[0].get("source_id")
+                    else f"src_{session_id}"
                 )
                 upload_fids = {int(r["frame_id"]) for r in upload_recs}
                 session_cps = [
@@ -659,23 +955,40 @@ class VideoUploadManager:
                     }
                 )
 
+                state_info = classify_verification_state(
+                    verdict=VerificationVerdict.INTEGRITY_VERIFIED.value,
+                    violations=report.get("violations"),
+                    has_trusted_reference=True,
+                    total_frames=len(upload_recs),
+                )
+                frame_states = classify_frame_result_states(
+                    upload_recs,
+                    violations=report.get("violations"),
+                    checkpoints=report.get("checkpoint_results") or session_cps,
+                    verified=state_info["verification_status"] == "VERIFIED",
+                )
+                completed_p_stages = _build_pipeline_stages("analysis_completion", completed=True)
                 duration_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
                 result_card = {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
+                    "session_id": session_id,
+                    "source_id": upload_source_id,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
                     "verdict": VerificationVerdict.INTEGRITY_VERIFIED.value,
+                    "verification_status": state_info["verification_status"],
                     "baseline_created": True,
                     "headline": "INTEGRITY VERIFIED — New SAKSHYA Baseline Created",
                     "summary": (
                         f"Sealed {extracted} frame(s) into a new trusted SAKSHYA reference "
                         f"with {len(session_cps)} Ed25519 signed checkpoint(s). All frames passed cryptographic verification."
                     ),
-                    "verified_frames": report["valid_records"],
-                    "total_frames": report["total_records"],
+                    "verified_frames": len(upload_recs) if report["is_valid"] else report["valid_records"],
+                    "total_frames": len(upload_recs) or report["total_records"],
                     "affected_frames": 0,
-                    "verification_percent": 100.0 if report["total_records"] > 0 else 0.0,
+                    "verification_percent": 100.0 if (upload_recs or report["total_records"]) else 0.0,
                     "reference_id": ref_record["reference_id"],
                     "first_affected_frame": None,
                     "reason": "None — All frames verified intact",
@@ -684,6 +997,8 @@ class VideoUploadManager:
                     "signatures_valid": report["signatures_valid"],
                     "duration_ms": duration_ms,
                     "created_at": utc_now_iso(),
+                    "pipeline_stages": completed_p_stages,
+                    "frame_states": frame_states,
                     "verification_report": report,
                     "trust_note": (
                         "This baseline now serves as the trusted reference for future integrity checks. "
@@ -694,6 +1009,7 @@ class VideoUploadManager:
                 self._db.record_verification_history(
                     {
                         "job_id": job_id,
+                        "investigation_id": investigation_id,
                         "upload_id": upload_id,
                         "filename": video["filename"],
                         "mode": mode,
@@ -709,6 +1025,34 @@ class VideoUploadManager:
                         "details": result_card,
                     }
                 )
+                self._db.upsert_investigation(
+                    {
+                        "investigation_id": investigation_id,
+                        "upload_id": upload_id,
+                        "session_id": session_id,
+                        "source_id": upload_source_id,
+                        "reference_id": ref_record["reference_id"],
+                        "latest_job_id": job_id,
+                        "processing_status": ProcessingStatus.COMPLETED.value,
+                        "current_stage": "analysis_completion",
+                        "pipeline_stages": completed_p_stages,
+                        "progress_percent": 100.0,
+                        "frame_count": extracted,
+                        "verified_frames": result_card["verified_frames"],
+                        "affected_frames": 0,
+                        "verification_status": state_info["verification_status"],
+                        "verdict": result_card["verdict"],
+                        "failure_reason": None,
+                        "mode": mode,
+                        "checkpoints": report.get("checkpoint_results") or session_cps,
+                        "evidence_summary": {
+                            "chain_head": last_record["chain_hash"] if last_record else None,
+                            "public_key_fingerprint": pub_id["public_key_fingerprint"],
+                            "first_frame_id": upload_recs[0]["frame_id"] if upload_recs else None,
+                            "last_frame_id": upload_recs[-1]["frame_id"] if upload_recs else None,
+                        },
+                    }
+                )
 
                 if last_record is not None:
                     frame_payload = dict(last_record)
@@ -720,13 +1064,16 @@ class VideoUploadManager:
                 self._emit_job_progress(
                     upload_id,
                     status="COMPLETED",
+                    processing_status=ProcessingStatus.COMPLETED.value,
                     stage="complete",
                     stages=_build_stages("complete", completed=True),
+                    pipeline_stage="analysis_completion",
+                    pipeline_stages=completed_p_stages,
                     extracted_frames=extracted,
                     target_frames=extracted,
-                    checkpoints_created=len(checkpoints),
+                    checkpoints_created=len(session_cps),
                     percent=100.0,
-                    message=f"Baseline created and verified ({extracted} frames, {len(checkpoints)} checkpoints).",
+                    message=f"Baseline created and verified ({extracted} frames, {len(session_cps)} checkpoints).",
                     result=result_card,
                     finished_at=utc_now_iso(),
                 )
@@ -740,8 +1087,10 @@ class VideoUploadManager:
                     upload_id,
                     stage="decode",
                     stages=_build_stages("decode"),
-                    percent=10.0,
-                    message="Decoding video container with OpenCV for inspection...",
+                    pipeline_stage="frame_extraction",
+                    pipeline_stages=_build_pipeline_stages("frame_extraction"),
+                    percent=12.0,
+                    message="Decoding video container with OpenCV for unreferenced inspection...",
                 )
                 sampled_hashes: list[str] = []
                 sampled_dhashes: list[tuple[int, str]] = []
@@ -770,16 +1119,19 @@ class VideoUploadManager:
                             )
                     sampled_dhashes.append((idx, dh))
                     if idx == 1 or idx % 4 == 0 or idx >= est_target:
-                        pct = round(min(80.0, 15.0 + (idx / max(1, est_target)) * 65.0), 1)
+                        pct = round(min(78.0, 18.0 + (idx / max(1, est_target)) * 60.0), 1)
                         cur_stage = "hash" if idx >= est_target else "extract"
+                        p_stage = "frame_fingerprinting" if idx >= est_target else "frame_extraction"
                         self._emit_job_progress(
                             upload_id,
                             stage=cur_stage,
                             stages=_build_stages(cur_stage),
+                            pipeline_stage=p_stage,
+                            pipeline_stages=_build_pipeline_stages(p_stage),
                             extracted_frames=idx,
                             target_frames=est_target,
                             percent=pct,
-                            message=f"Extracting & hashing frame {idx} of {est_target} — {int(round(pct))}%",
+                            message=f"Extracting & fingerprinting frame {idx} of {est_target} — {int(round(pct))}%",
                         )
 
                 sampled_count = self._sample_video_once(
@@ -796,42 +1148,52 @@ class VideoUploadManager:
                     self._emit_job_progress(
                         upload_id,
                         status="CANCELLED",
+                        processing_status=ProcessingStatus.CANCELLED.value,
                         message="Inspection cancelled by user.",
                         finished_at=utc_now_iso(),
                     )
                     return
 
-                # Stage: Chain checking
                 self._emit_job_progress(
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
-                    percent=88.0,
-                    message="Analyzing visual continuity and sequence transitions...",
+                    pipeline_stage="hash_chain_generation",
+                    pipeline_stages=_build_pipeline_stages("hash_chain_generation", skipped={"hash_chain_generation", "checkpoint_creation"}),
+                    percent=86.0,
+                    message="Checking sequence transitions without altering evidence vault...",
                 )
 
-                # Stage: Verification
                 self._emit_job_progress(
                     upload_id,
                     stage="verify",
                     stages=_build_stages("verify"),
-                    percent=95.0,
+                    pipeline_stage="integrity_verification",
+                    pipeline_stages=_build_pipeline_stages("integrity_verification", skipped={"hash_chain_generation", "checkpoint_creation"}),
+                    percent=94.0,
                     message="Checking trusted vault registry for matching reference manifest...",
                 )
 
+                completed_p_stages = _build_pipeline_stages(
+                    "analysis_completion",
+                    completed=True,
+                    skipped={"hash_chain_generation", "checkpoint_creation"},
+                )
+                unref_reason = "No trusted SAKSHYA reference exists for this video (insufficient prior evidence)"
                 duration_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
                 result_card = {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
                     "verdict": VerificationVerdict.AUTHENTICITY_UNVERIFIED.value,
+                    "verification_status": "UNVERIFIABLE",
                     "baseline_created": False,
-                    "headline": "AUTHENTICITY UNVERIFIED — No Trusted SAKSHYA Reference",
+                    "headline": "UNVERIFIABLE — No Trusted SAKSHYA Reference",
                     "summary": (
                         "No trusted original SAKSHYA reference or previously sealed manifest exists for this video. "
-                        "SAKSHYA cannot establish whether this video was edited before upload, but you can create "
-                        "a new integrity baseline right now to detect any future alterations."
+                        "Insufficient evidence exists to classify frames as verified or modified, so frames remain UNVERIFIABLE."
                     ),
                     "verified_frames": 0,
                     "total_frames": sampled_count,
@@ -839,12 +1201,13 @@ class VideoUploadManager:
                     "verification_percent": 0.0,
                     "reference_id": None,
                     "first_affected_frame": None,
-                    "reason": "No trusted SAKSHYA reference exists for this video",
+                    "reason": unref_reason,
                     "affected_timestamp": utc_now_iso(),
                     "checkpoints_verified": 0,
                     "signatures_valid": False,
                     "duration_ms": duration_ms,
                     "created_at": utc_now_iso(),
+                    "pipeline_stages": completed_p_stages,
                     "forensic_observations": [
                         f"File SHA-256: {video['file_sha256']}",
                         f"Resolution: {video['width']}x{video['height']} @ {video['fps']} FPS ({video['duration_sec']}s)",
@@ -852,14 +1215,15 @@ class VideoUploadManager:
                     ],
                     "discontinuity_events": sharp_jumps,
                     "trust_note": (
-                        "SAKSHYA verifies cryptographic integrity against a trusted reference and never labels "
-                        "an unknown video as authentic or performs AI deepfake detection."
+                        "SAKSHYA verifies cryptographic integrity against a trusted reference and never classifies "
+                        "an unreferenced video as modified or authentic without prior evidence."
                     ),
                 }
 
                 self._db.record_verification_history(
                     {
                         "job_id": job_id,
+                        "investigation_id": investigation_id,
                         "upload_id": upload_id,
                         "filename": video["filename"],
                         "mode": mode,
@@ -875,16 +1239,37 @@ class VideoUploadManager:
                         "details": result_card,
                     }
                 )
+                self._db.upsert_investigation(
+                    {
+                        "investigation_id": investigation_id,
+                        "upload_id": upload_id,
+                        "latest_job_id": job_id,
+                        "processing_status": ProcessingStatus.COMPLETED.value,
+                        "current_stage": "analysis_completion",
+                        "pipeline_stages": completed_p_stages,
+                        "progress_percent": 100.0,
+                        "frame_count": sampled_count,
+                        "verified_frames": 0,
+                        "affected_frames": 0,
+                        "verification_status": "UNVERIFIABLE",
+                        "verdict": result_card["verdict"],
+                        "failure_reason": unref_reason,
+                        "mode": mode,
+                    }
+                )
 
                 self._emit_job_progress(
                     upload_id,
                     status="COMPLETED",
+                    processing_status=ProcessingStatus.COMPLETED.value,
                     stage="complete",
                     stages=_build_stages("complete", completed=True),
+                    pipeline_stage="analysis_completion",
+                    pipeline_stages=completed_p_stages,
                     extracted_frames=sampled_count,
                     target_frames=sampled_count,
                     percent=100.0,
-                    message="Inspection completed — no trusted reference found.",
+                    message="Inspection completed — status UNVERIFIABLE (no trusted reference).",
                     result=result_card,
                     finished_at=utc_now_iso(),
                 )
@@ -895,15 +1280,19 @@ class VideoUploadManager:
             # ----------------------------------------------------------
             ref = self._resolve_reference(upload_id, reference_id, video)
             if ref is None:
+                completed_p_stages = _build_pipeline_stages("analysis_completion", completed=True)
+                unref_reason = "No trusted SAKSHYA reference available for comparison"
                 duration_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
                 result_card = {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
                     "verdict": VerificationVerdict.AUTHENTICITY_UNVERIFIED.value,
+                    "verification_status": "UNVERIFIABLE",
                     "baseline_created": False,
-                    "headline": "AUTHENTICITY UNVERIFIED — No Trusted Reference Found",
+                    "headline": "UNVERIFIABLE — No Trusted Reference Found",
                     "summary": (
                         "No trusted SAKSHYA reference exists yet in the vault. "
                         "Create a new SAKSHYA integrity baseline first to establish cryptographic proof for future verifications."
@@ -914,20 +1303,21 @@ class VideoUploadManager:
                     "verification_percent": 0.0,
                     "reference_id": None,
                     "first_affected_frame": None,
-                    "reason": "No trusted SAKSHYA reference available",
+                    "reason": unref_reason,
                     "affected_timestamp": None,
                     "checkpoints_verified": 0,
                     "signatures_valid": False,
                     "duration_ms": duration_ms,
                     "created_at": utc_now_iso(),
+                    "pipeline_stages": completed_p_stages,
                     "trust_note": (
-                        "SAKSHYA never labels an unreferenced video as original or authentic. "
-                        "Create a baseline or select an existing trusted reference."
+                        "SAKSHYA never labels an unreferenced video as original or modified without baseline evidence."
                     ),
                 }
                 self._db.record_verification_history(
                     {
                         "job_id": job_id,
+                        "investigation_id": investigation_id,
                         "upload_id": upload_id,
                         "filename": video["filename"],
                         "mode": mode,
@@ -936,20 +1326,38 @@ class VideoUploadManager:
                         "total_frames": 0,
                         "affected_frames": 0,
                         "first_affected_frame": None,
-                        "reason": result_card["reason"],
+                        "reason": unref_reason,
                         "reference_id": None,
                         "duration_ms": duration_ms,
                         "created_at": result_card["created_at"],
                         "details": result_card,
                     }
                 )
+                self._db.upsert_investigation(
+                    {
+                        "investigation_id": investigation_id,
+                        "upload_id": upload_id,
+                        "latest_job_id": job_id,
+                        "processing_status": ProcessingStatus.COMPLETED.value,
+                        "current_stage": "analysis_completion",
+                        "pipeline_stages": completed_p_stages,
+                        "progress_percent": 100.0,
+                        "verification_status": "UNVERIFIABLE",
+                        "verdict": result_card["verdict"],
+                        "failure_reason": unref_reason,
+                        "mode": mode,
+                    }
+                )
                 self._emit_job_progress(
                     upload_id,
                     status="COMPLETED",
+                    processing_status=ProcessingStatus.COMPLETED.value,
                     stage="completed",
                     stages=_build_stages("completed", completed=True),
+                    pipeline_stage="analysis_completion",
+                    pipeline_stages=completed_p_stages,
                     percent=100.0,
-                    message="No trusted reference found.",
+                    message="No trusted reference found (UNVERIFIABLE).",
                     result=result_card,
                     finished_at=utc_now_iso(),
                 )
@@ -988,8 +1396,10 @@ class VideoUploadManager:
                     upload_id,
                     stage="decode",
                     stages=_build_stages("decode"),
-                    percent=10.0,
-                    message=f"Opening candidate video container...",
+                    pipeline_stage="frame_extraction",
+                    pipeline_stages=_build_pipeline_stages("frame_extraction"),
+                    percent=12.0,
+                    message="Opening candidate video container...",
                 )
                 candidate_frames: list[tuple[int, bytes, str]] = []
 
@@ -1003,16 +1413,19 @@ class VideoUploadManager:
                     fhash = compute_frame_hash(frame_bytes)
                     candidate_frames.append((idx, frame_bytes, fhash))
                     if idx == 1 or idx % 4 == 0 or idx >= est_target:
-                        pct = round(min(80.0, 15.0 + (idx / max(1, est_target)) * 65.0), 1)
+                        pct = round(min(78.0, 18.0 + (idx / max(1, est_target)) * 60.0), 1)
                         cur_stage = "hash" if idx >= est_target else "extract"
+                        p_stage = "frame_fingerprinting" if idx >= est_target else "frame_extraction"
                         self._emit_job_progress(
                             upload_id,
                             stage=cur_stage,
                             stages=_build_stages(cur_stage),
+                            pipeline_stage=p_stage,
+                            pipeline_stages=_build_pipeline_stages(p_stage),
                             extracted_frames=idx,
                             target_frames=est_target,
                             percent=pct,
-                            message=f"Extracting & hashing candidate frame {idx} of {est_target} — {int(round(pct))}%",
+                            message=f"Extracting & fingerprinting candidate frame {idx} of {est_target} — {int(round(pct))}%",
                         )
 
                 self._sample_video_once(
@@ -1029,6 +1442,7 @@ class VideoUploadManager:
                     self._emit_job_progress(
                         upload_id,
                         status="CANCELLED",
+                        processing_status=ProcessingStatus.CANCELLED.value,
                         message="Verification cancelled by user.",
                         finished_at=utc_now_iso(),
                     )
@@ -1038,14 +1452,18 @@ class VideoUploadManager:
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
-                    percent=88.0,
+                    pipeline_stage="hash_chain_generation",
+                    pipeline_stages=_build_pipeline_stages("hash_chain_generation"),
+                    percent=85.0,
                     message="Validating sequence indices and link continuity...",
                 )
                 self._emit_job_progress(
                     upload_id,
                     stage="verify",
                     stages=_build_stages("verify"),
-                    percent=95.0,
+                    pipeline_stage="integrity_verification",
+                    pipeline_stages=_build_pipeline_stages("integrity_verification"),
+                    percent=94.0,
                     message="Comparing frame hashes against reference & checking Ed25519 signatures...",
                 )
 
@@ -1149,6 +1567,8 @@ class VideoUploadManager:
                     upload_id,
                     stage="decode",
                     stages=_build_stages("decode"),
+                    pipeline_stage="metadata_extraction",
+                    pipeline_stages=_build_pipeline_stages("metadata_extraction"),
                     percent=20.0,
                     message="Reading stored original frame records...",
                 )
@@ -1156,32 +1576,40 @@ class VideoUploadManager:
                     upload_id,
                     stage="extract",
                     stages=_build_stages("extract"),
-                    percent=40.0,
+                    pipeline_stage="frame_extraction",
+                    pipeline_stages=_build_pipeline_stages("frame_extraction"),
+                    percent=38.0,
                     message="Loading original frame bytes...",
                 )
                 self._emit_job_progress(
                     upload_id,
                     stage="hash",
                     stages=_build_stages("hash"),
-                    percent=60.0,
+                    pipeline_stage="frame_fingerprinting",
+                    pipeline_stages=_build_pipeline_stages("frame_fingerprinting"),
+                    percent=56.0,
                     message="Recomputing SHA-256 frame hashes...",
                 )
                 self._emit_job_progress(
                     upload_id,
                     stage="chain",
                     stages=_build_stages("chain"),
+                    pipeline_stage="hash_chain_generation",
+                    pipeline_stages=_build_pipeline_stages("hash_chain_generation"),
                     extracted_frames=len(active_records),
                     target_frames=len(active_records),
-                    percent=80.0,
+                    percent=74.0,
                     message="Validating FS1-LINK hash chain linkage...",
                 )
                 self._emit_job_progress(
                     upload_id,
                     stage="verify",
                     stages=_build_stages("verify"),
+                    pipeline_stage="integrity_verification",
+                    pipeline_stages=_build_pipeline_stages("integrity_verification"),
                     extracted_frames=len(active_records),
                     target_frames=len(active_records),
-                    percent=95.0,
+                    percent=92.0,
                     message="Verifying Ed25519 checkpoints and public key signatures...",
                 )
                 all_active_records = self._db.get_all_records()
@@ -1226,16 +1654,33 @@ class VideoUploadManager:
                 else 0.0
             )
 
+            completed_p_stages = _build_pipeline_stages("analysis_completion", completed=True)
+            state_info = classify_verification_state(
+                verdict=VerificationVerdict.INTEGRITY_VERIFIED.value if not violations else VerificationVerdict.TAMPERING_DETECTED.value,
+                violations=violations,
+                has_trusted_reference=True,
+                total_frames=compared_total,
+            )
+            frame_states = classify_frame_result_states(
+                prod_records if is_different_upload else active_records,
+                violations=violations,
+                checkpoints=ref_report.get("checkpoint_results") or checkpoints,
+                verified=True,
+            )
+
             if not violations:
                 verdict = VerificationVerdict.INTEGRITY_VERIFIED.value
                 result_card = {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
+                    "session_id": ref_session,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
                     "verdict": verdict,
+                    "verification_status": state_info["verification_status"],
                     "baseline_created": False,
-                    "headline": "INTEGRITY VERIFIED",
+                    "headline": "VERIFIED — All Frames Intact",
                     "summary": (
                         f"All {verified_count} compared frames match trusted reference {ref_id} "
                         f"with {checkpoints_verified} valid Ed25519 checkpoint(s)."
@@ -1252,6 +1697,8 @@ class VideoUploadManager:
                     "signatures_valid": signatures_valid,
                     "duration_ms": duration_ms,
                     "created_at": utc_now_iso(),
+                    "pipeline_stages": completed_p_stages,
+                    "frame_states": frame_states,
                     "verification_report": ref_report,
                     "trust_note": (
                         "Cryptographic verification confirms zero alteration relative to the trusted SAKSHYA reference."
@@ -1292,7 +1739,7 @@ class VideoUploadManager:
                         verification_result="COMPROMISED",
                         signature_status=sig_status,
                         description=str(v.get("message", reason_text)),
-                        details={"job_id": job_id, "reference_id": ref_id, "filename": video["filename"]},
+                        details={"job_id": job_id, "investigation_id": investigation_id, "reference_id": ref_id, "filename": video["filename"]},
                     )
 
                 self._db.update_integrity_state(
@@ -1303,12 +1750,15 @@ class VideoUploadManager:
 
                 result_card = {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
+                    "session_id": ref_session,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
                     "verdict": verdict,
+                    "verification_status": state_info["verification_status"],
                     "baseline_created": False,
-                    "headline": "TAMPERING DETECTED",
+                    "headline": f"{state_info['verification_status']} — Integrity Violation Detected",
                     "summary": (
                         f"Detected {affected_count} affected frame(s) compared against trusted reference {ref_id}. "
                         f"First affected frame: #{first_fid}."
@@ -1326,6 +1776,8 @@ class VideoUploadManager:
                     "signatures_valid": signatures_valid,
                     "duration_ms": duration_ms,
                     "created_at": utc_now_iso(),
+                    "pipeline_stages": completed_p_stages,
+                    "frame_states": frame_states,
                     "violations": violations[:25],
                     "verification_report": ref_report,
                     "trust_note": (
@@ -1349,6 +1801,7 @@ class VideoUploadManager:
             self._db.record_verification_history(
                 {
                     "job_id": job_id,
+                    "investigation_id": investigation_id,
                     "upload_id": upload_id,
                     "filename": video["filename"],
                     "mode": mode,
@@ -1364,13 +1817,42 @@ class VideoUploadManager:
                     "details": result_card,
                 }
             )
+            self._db.upsert_investigation(
+                {
+                    "investigation_id": investigation_id,
+                    "upload_id": upload_id,
+                    "session_id": ref_session,
+                    "source_id": (prod_records[0].get("source_id") if prod_records else None) or f"src_{ref_session}",
+                    "reference_id": ref_id,
+                    "latest_job_id": job_id,
+                    "processing_status": ProcessingStatus.COMPLETED.value,
+                    "current_stage": "analysis_completion",
+                    "pipeline_stages": completed_p_stages,
+                    "progress_percent": 100.0,
+                    "frame_count": compared_total,
+                    "verified_frames": result_card["verified_frames"],
+                    "affected_frames": result_card["affected_frames"],
+                    "verification_status": state_info["verification_status"],
+                    "verdict": result_card["verdict"],
+                    "failure_reason": None if state_info["verification_status"] == "VERIFIED" else result_card["reason"],
+                    "mode": mode,
+                    "checkpoints": ref_report.get("checkpoint_results") or checkpoints,
+                    "evidence_summary": {
+                        "first_affected_frame": result_card["first_affected_frame"],
+                        "public_key_fingerprint": pub_id["public_key_fingerprint"],
+                    },
+                }
+            )
 
             self._ws.broadcast_threadsafe("integrity_update", self._db.get_summary())
             self._emit_job_progress(
                 upload_id,
                 status="COMPLETED",
+                processing_status=ProcessingStatus.COMPLETED.value,
                 stage="complete",
                 stages=_build_stages("complete", completed=True),
+                pipeline_stage="analysis_completion",
+                pipeline_stages=completed_p_stages,
                 extracted_frames=compared_total,
                 target_frames=compared_total,
                 percent=100.0,
@@ -1380,11 +1862,34 @@ class VideoUploadManager:
             )
         except Exception as exc:
             logger.exception("Video analysis job %s failed: %s", job_id, exc)
+            if self._telemetry is not None:
+                self._telemetry.record_event(
+                    category="video_processing",
+                    code="VIDEO_ANALYSIS_FAILED",
+                    message=f"Video analysis job {job_id} failed for '{upload_id}': {exc}",
+                    severity="ERROR",
+                    counter="video_processing_failures",
+                    details={"upload_id": upload_id, "job_id": job_id},
+                )
+            err_stages = _build_pipeline_stages("integrity_verification", error=True)
+            self._db.upsert_investigation(
+                {
+                    "investigation_id": investigation_id,
+                    "upload_id": upload_id,
+                    "processing_status": ProcessingStatus.FAILED.value,
+                    "verification_status": "PROCESSING ERROR",
+                    "pipeline_stages": err_stages,
+                    "failure_reason": str(exc),
+                }
+            )
             self._emit_job_progress(
                 upload_id,
                 status="ERROR",
+                processing_status=ProcessingStatus.FAILED.value,
+                pipeline_stage="integrity_verification",
+                pipeline_stages=err_stages,
                 error=str(exc),
-                message=f"Analysis failed: {exc}",
+                message=f"PROCESSING ERROR: {exc}",
                 finished_at=utc_now_iso(),
             )
 

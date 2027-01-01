@@ -11,6 +11,7 @@ export function SettingsView({ onClearAll, isLoading, onNotify, readOnly = false
   const [wsUrl, setWsUrl] = useState(socketService.getWsUrl());
   const [probe, setProbe] = useState(null);
   const [probing, setProbing] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   const handleProbe = async () => {
     setProbing(true);
@@ -135,23 +136,57 @@ export function SettingsView({ onClearAll, isLoading, onNotify, readOnly = false
         </div>
       </div>
 
-      {/* Danger Zone: Clear Session Vault */}
-      <div className="fs-alert-danger p-6 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="font-bold uppercase">Reset Local Demo Database</div>
-          <p className="opacity-85 text-[11px] mt-1">
-            Clears stored frames, hash chain, checkpoints, and incidents to begin a fresh demonstration session.
-          </p>
+      {/* Danger Zone: Clear Session Vault with Explicit Confirmation */}
+      <div className="fs-alert-danger p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="font-bold uppercase">Reset Local Demo Database</div>
+            <p className="opacity-85 text-[11px] mt-1">
+              Clears stored frames, hash chain, checkpoints, investigations, and incidents to begin a fresh demonstration session.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => !readOnly && setConfirmClearOpen(true)}
+            disabled={isLoading || readOnly || !onClearAll || confirmClearOpen}
+            title={readOnly ? 'Read-Only Observer Mode cannot erase vault' : undefined}
+            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 disabled:opacity-45 transition-colors"
+          >
+            <Trash2 className="w-4 h-4" />
+            <span>{readOnly ? 'Read-Only Observer' : 'Clear All Session Data'}</span>
+          </button>
         </div>
-        <button
-          onClick={() => !readOnly && onClearAll?.()}
-          disabled={isLoading || readOnly || !onClearAll}
-          title={readOnly ? 'Read-Only Observer Mode cannot erase vault' : undefined}
-          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-2 disabled:opacity-45 transition-colors"
-        >
-          <Trash2 className="w-4 h-4" />
-          <span>{readOnly ? 'Read-Only Observer' : 'Clear All Session Data'}</span>
-        </button>
+
+        {confirmClearOpen && !readOnly && (
+          <div
+            className="p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3"
+            style={{ backgroundColor: 'var(--fs-surface)', borderColor: 'var(--fs-error-border)' }}
+          >
+            <div className="text-[11px]">
+              <strong>Confirm permanent local reset:</strong> This deletes all local vault records, checkpoints, and investigations.
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  setConfirmClearOpen(false);
+                  await onClearAll?.();
+                }}
+                disabled={isLoading}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold"
+              >
+                Confirm Clear Vault
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(false)}
+                className="px-3.5 py-1.5 rounded-lg fs-surface-2 font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -62,6 +62,8 @@ export function ForensicReplayView({
   checkpoints: fallbackCheckpoints = [],
   incidents: fallbackIncidents = [],
   streamState,
+  activeInvestigation = null,
+  onSelectInvestigation = null,
   initialTarget = null,
   onClearInitialTarget = null,
   onOpenFrameDetail,
@@ -106,6 +108,15 @@ export function ForensicReplayView({
       const list = res?.sessions || [];
       setSessions(list);
       setSelectedSessionKey((prev) => {
+        if (activeInvestigation) {
+          const invMatch = list.find(
+            (s) =>
+              (activeInvestigation.upload_id && s.upload_id === activeInvestigation.upload_id) ||
+              (activeInvestigation.session_id && s.session_id === activeInvestigation.session_id) ||
+              (activeInvestigation.source_id && s.source_id === activeInvestigation.source_id)
+          );
+          if (invMatch) return invMatch.key;
+        }
         if (prev && list.some((s) => s.key === prev)) return prev;
         const firstUpload = list.find((s) => s.kind === 'upload' && s.frame_count > 0);
         return firstUpload ? firstUpload.key : list[0]?.key || 'global';
@@ -113,7 +124,21 @@ export function ForensicReplayView({
     } catch {
       // Offline fallback handled cleanly by props
     }
-  }, []);
+  }, [activeInvestigation]);
+
+  useEffect(() => {
+    if (!activeInvestigation || sessions.length === 0 || initialTarget) return;
+    const match = sessions.find(
+      (s) =>
+        (activeInvestigation.upload_id && s.upload_id === activeInvestigation.upload_id) ||
+        (activeInvestigation.session_id && s.session_id === activeInvestigation.session_id) ||
+        (activeInvestigation.source_id && s.source_id === activeInvestigation.source_id)
+    );
+    if (match && match.key !== selectedSessionKey) {
+      setIsPlaying(false);
+      setSelectedSessionKey(match.key);
+    }
+  }, [activeInvestigation?.investigation_id, sessions]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     refreshSessionsList();
@@ -554,8 +579,13 @@ export function ForensicReplayView({
             <select
               value={selectedSessionKey}
               onChange={(e) => {
+                const nextKey = e.target.value;
                 setIsPlaying(false);
-                setSelectedSessionKey(e.target.value);
+                setSelectedSessionKey(nextKey);
+                const chosen = sessions.find((s) => s.key === nextKey);
+                if (chosen?.investigation_id && onSelectInvestigation) {
+                  onSelectInvestigation(chosen.investigation_id);
+                }
               }}
               aria-label="Select Replay Session"
               className="fs-input min-w-[220px]"
@@ -744,10 +774,12 @@ export function ForensicReplayView({
                       type="button"
                       key={spd}
                       onClick={() => setPlaybackSpeed(spd)}
-                      className="px-2.5 py-1 text-[11px] font-mono rounded-lg transition-colors"
+                      className={`px-2.5 py-1 text-[11px] font-mono rounded-lg transition-colors ${
+                        active ? 'text-white dark:text-[#0B0D12]' : ''
+                      }`}
                       style={{
                         backgroundColor: active ? 'var(--fs-cyan)' : 'transparent',
-                        color: active ? '#0B0D12' : 'var(--fs-text-muted)',
+                        color: active ? undefined : 'var(--fs-text-muted)',
                         fontWeight: active ? 700 : 500,
                       }}
                     >
@@ -845,19 +877,24 @@ export function ForensicReplayView({
                     className={`p-3 rounded-xl text-xs font-mono ${
                       comparisonData.verification_result === 'MISMATCH_DETECTED' || isCurrentCompromised
                         ? 'fs-alert-danger'
+                        : currentFrame?.result_state === 'UNVERIFIABLE'
+                        ? 'fs-alert-warning'
                         : 'fs-alert-success'
                     }`}
                   >
                     <div className="font-bold">
-                      {comparisonData.verification_result === 'MISMATCH_DETECTED'
-                        ? 'CRYPTOGRAPHIC MISMATCH AT PLAYHEAD'
+                      {currentFrame?.result_state
+                        ? `${currentFrame.result_state} AT PLAYHEAD`
+                        : comparisonData.verification_result === 'MISMATCH_DETECTED'
+                        ? 'MODIFIED — CRYPTOGRAPHIC MISMATCH AT PLAYHEAD'
                         : isCurrentCompromised
-                        ? 'FORENSIC SEQUENCE / LINK VIOLATION AT PLAYHEAD'
-                        : 'SHA-256 & FS1-LINK VERIFIED INTACT'}
+                        ? 'MODIFIED / MISSING — VIOLATION AT PLAYHEAD'
+                        : 'VERIFIED — SHA-256 & FS1-LINK INTACT'}
                     </div>
                     <p className="text-[11px] mt-0.5 opacity-95">
                       {comparisonData.mismatch_reason ||
                         activeViolations[0]?.message ||
+                        currentFrame?.verification_reason ||
                         'Immutable vault bytes match recorded SHA-256 fingerprint cleanly.'}
                     </p>
                   </div>

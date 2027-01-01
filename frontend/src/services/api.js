@@ -320,8 +320,12 @@ export async function resetTamper({ clear_all = false } = {}) {
 
 // --- Ed25519 Signed Checkpoints ---
 
-export async function getCheckpoints() {
-  return await request('/api/checkpoints', { method: 'GET' });
+export async function getCheckpoints({ sessionId = null, investigationId = null } = {}) {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('session_id', String(sessionId));
+  if (investigationId) params.set('investigation_id', String(investigationId));
+  const qs = params.toString();
+  return await request(`/api/checkpoints${qs ? `?${qs}` : ''}`, { method: 'GET' });
 }
 
 export async function getPublicKeyIdentity() {
@@ -332,19 +336,88 @@ export async function verifyCheckpoints() {
   return await request('/api/checkpoints/verify', { method: 'POST', body: JSON.stringify({}) });
 }
 
+export async function getCheckpointHistory(limit = 30) {
+  return await request(`/api/checkpoints/history?limit=${encodeURIComponent(limit)}`, {
+    method: 'GET',
+  });
+}
+
+// --- Portable Self-Verifiable Evidence Packages ---
+
+export async function exportEvidencePackage({
+  investigationId = null,
+  sessionId = null,
+  sourceId = null,
+  includeFrames = true,
+  includeOriginalMedia = false,
+} = {}) {
+  const params = new URLSearchParams();
+  if (investigationId) params.set('investigation_id', String(investigationId));
+  if (sessionId) params.set('session_id', String(sessionId));
+  if (sourceId) params.set('source_id', String(sourceId));
+  params.set('include_frames', String(Boolean(includeFrames)));
+  params.set('include_original_media', String(Boolean(includeOriginalMedia)));
+  return await request(`/api/evidence/package?${params.toString()}`, { method: 'GET' });
+}
+
+export async function verifyEvidencePackage(evidencePackage, { publicKeyPem = null } = {}) {
+  return await request('/api/evidence/verify-package', {
+    method: 'POST',
+    body: JSON.stringify({
+      package: evidencePackage,
+      ...(publicKeyPem ? { public_key_pem: String(publicKeyPem) } : {}),
+    }),
+  });
+}
+
+// --- Unified Forensic Investigations API ---
+
+export async function listInvestigations(limit = 50) {
+  return await request(`/api/investigations?limit=${limit}`, { method: 'GET' });
+}
+
+export async function getInvestigation(investigationId) {
+  return await request(`/api/investigations/${encodeURIComponent(investigationId)}`, { method: 'GET' });
+}
+
+export async function verifyInvestigation(investigationId) {
+  return await request(`/api/investigations/${encodeURIComponent(investigationId)}/verify`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function deleteInvestigation(investigationId) {
+  return await request(`/api/investigations/${encodeURIComponent(investigationId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function checkDuplicateVideo({ filename, fileSizeBytes = null, fileSha256 = null }) {
+  return await request('/api/videos/check-duplicate', {
+    method: 'POST',
+    body: JSON.stringify({
+      filename: String(filename || ''),
+      file_size_bytes: fileSizeBytes != null ? Number(fileSizeBytes) : null,
+      file_sha256: fileSha256 || null,
+    }),
+  });
+}
+
 // --- Video Upload, Extraction & Authenticity Assessment ---
 
-export function uploadVideoFile(file, { onProgress = null, signal = null } = {}) {
+export function uploadVideoFile(file, { onProgress = null, signal = null, duplicatePolicy = 'allow' } = {}) {
   const form = new FormData();
   form.append('file', file);
+  const policyQs = duplicatePolicy ? `?duplicate_policy=${encodeURIComponent(duplicatePolicy)}` : '';
 
   if (!onProgress && !signal) {
-    return request('/api/videos/upload', { method: 'POST', body: form });
+    return request(`/api/videos/upload${policyQs}`, { method: 'POST', body: form });
   }
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const url = `${currentBaseUrl}/api/videos/upload`;
+    const url = `${currentBaseUrl}/api/videos/upload${policyQs}`;
 
     const onAbortSignal = () => {
       xhr.abort();
@@ -421,6 +494,7 @@ export async function analyzeVideo(
   {
     mode = 'verify_reference',
     reference_id = null,
+    investigation_id = null,
     extract_fps = 2.0,
     max_frames = 40,
     jpeg_quality = 85,
@@ -432,6 +506,7 @@ export async function analyzeVideo(
     body: JSON.stringify({
       mode,
       reference_id,
+      investigation_id,
       extract_fps: Number(extract_fps),
       max_frames: Number(max_frames),
       jpeg_quality: Number(jpeg_quality),
@@ -526,8 +601,70 @@ export async function listIncidents(limit = 100) {
   return await request(`/api/incidents?limit=${limit}`, { method: 'GET' });
 }
 
-export async function exportVerificationReport() {
-  return await request('/api/reports/export', { method: 'GET' });
+export async function exportVerificationReport({
+  sessionId = null,
+  investigationId = null,
+  sourceId = null,
+  recordAudit = true,
+} = {}) {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('session_id', String(sessionId));
+  if (investigationId) params.set('investigation_id', String(investigationId));
+  if (sourceId) params.set('source_id', String(sourceId));
+  params.set('record_audit', String(Boolean(recordAudit)));
+  const qs = params.toString();
+  return await request(`/api/reports/export${qs ? `?${qs}` : ''}`, { method: 'GET' });
+}
+
+export async function downloadVerificationReportPdf({
+  sessionId = null,
+  investigationId = null,
+  sourceId = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('session_id', String(sessionId));
+  if (investigationId) params.set('investigation_id', String(investigationId));
+  if (sourceId) params.set('source_id', String(sourceId));
+  const qs = params.toString();
+  const url = `${currentBaseUrl}/api/reports/export/pdf${qs ? `?${qs}` : ''}`;
+  const activeBearer = authStorage.getActiveBearerToken();
+  const res = await fetch(url, {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: {
+      ...(activeBearer ? { Authorization: `Bearer ${activeBearer}` } : {}),
+    },
+  });
+  if (!res.ok) {
+    let errMsg = `PDF export failed with HTTP status ${res.status}`;
+    try {
+      const jsonErr = await res.json();
+      if (jsonErr?.error?.message) errMsg = jsonErr.error.message;
+    } catch {
+      // Ignore parse error
+    }
+    throw new ApiError(res.status, 'PDF_EXPORT_FAILED', errMsg);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  return {
+    blob,
+    filename: match ? match[1] : 'sakshya-forensic-report.pdf',
+    reportId: res.headers.get('x-sakshya-report-id') || null,
+    reportSha256: res.headers.get('x-sakshya-report-sha256') || null,
+  };
+}
+
+export async function getReportHistory({
+  investigationId = null,
+  sessionId = null,
+  limit = 40,
+} = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (investigationId) params.set('investigation_id', String(investigationId));
+  if (sessionId) params.set('session_id', String(sessionId));
+  return await request(`/api/reports/history?${params.toString()}`, { method: 'GET' });
 }
 
 export async function probeBackendHealth(customUrl = null) {
@@ -555,14 +692,25 @@ export async function getDeviceNetworkInfo() {
   return await request('/api/devices/network-info', { method: 'GET' });
 }
 
-export async function createPairingSession(deviceName = 'Mobile Camera', { ttlSeconds = 300, originOverride = null } = {}) {
+export async function createPairingSession(
+  deviceName = 'Mobile Camera',
+  { ttlSeconds = 300, originOverride = null, deviceType = 'mobile_camera', investigationId = null } = {}
+) {
   return await request('/api/devices/pairing-session', {
     method: 'POST',
     body: JSON.stringify({
       device_name: deviceName,
+      device_type: deviceType || 'mobile_camera',
       ttl_seconds: Number(ttlSeconds),
       origin_override: originOverride || null,
+      investigation_id: investigationId || null,
     }),
+  });
+}
+
+export async function getLiveSessions(limit = 30) {
+  return await request(`/api/auth/sessions?limit=${encodeURIComponent(limit)}`, {
+    method: 'GET',
   });
 }
 

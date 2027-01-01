@@ -32,6 +32,7 @@ export class WebRTCConnection {
     onTrack,
     onRemoteStreamRemoved,
     onStateChange,
+    onStats,
     onError,
     onCommand,
     onViewerCountChange,
@@ -45,6 +46,7 @@ export class WebRTCConnection {
     this.onTrack = onTrack || (() => {});
     this.onRemoteStreamRemoved = onRemoteStreamRemoved || (() => {});
     this.onStateChange = onStateChange || (() => {});
+    this.onStats = onStats || (() => {});
     this.onError = onError || (() => {});
     this.onCommand = onCommand || (() => {});
     this.onViewerCountChange = onViewerCountChange || (() => {});
@@ -54,6 +56,7 @@ export class WebRTCConnection {
     this.isClosed = false;
     this.reconnectTimer = null;
     this.pingTimer = null;
+    this.statsTimer = null;
     this.reconnectAttempts = 0;
 
     this._handleOnline = () => {
@@ -164,12 +167,76 @@ export class WebRTCConnection {
         this.ws.send(JSON.stringify({ type: 'ping' }));
       }
     }, 15000);
+    this._startStatsPolling();
   }
 
   _stopPing() {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    this._stopStatsPolling();
+  }
+
+  _startStatsPolling() {
+    this._stopStatsPolling();
+    this.statsTimer = setInterval(async () => {
+      if (this.isClosed || this.peers.size === 0) return;
+      for (const [, entry] of this.peers.entries()) {
+        if (entry.pc.connectionState !== 'connected' || typeof entry.pc.getStats !== 'function') {
+          continue;
+        }
+        try {
+          const report = await entry.pc.getStats();
+          let rttMs = null;
+          let jitterMs = null;
+          let packetsLost = null;
+          let fps = null;
+
+          report.forEach((stat) => {
+            if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && typeof stat.currentRoundTripTime === 'number') {
+              rttMs = Math.round(stat.currentRoundTripTime * 1000);
+            } else if ((stat.type === 'inbound-rtp' || stat.type === 'outbound-rtp') && (stat.kind === 'video' || stat.mediaType === 'video')) {
+              if (typeof stat.framesPerSecond === 'number') {
+                fps = Math.round(stat.framesPerSecond * 10) / 10;
+              }
+              if (typeof stat.packetsLost === 'number') {
+                packetsLost = stat.packetsLost;
+              }
+              if (typeof stat.jitter === 'number') {
+                jitterMs = Math.round(stat.jitter * 10000) / 10;
+              }
+            }
+          });
+
+          if (rttMs !== null || fps !== null || packetsLost !== null) {
+            let quality = 'GOOD';
+            if ((rttMs !== null && rttMs > 250) || (packetsLost !== null && packetsLost > 15)) {
+              quality = 'DEGRADED';
+            } else if ((rttMs === null || rttMs <= 75) && (packetsLost === null || packetsLost <= 1)) {
+              quality = 'EXCELLENT';
+            }
+            this.onStats({
+              rttMs,
+              jitterMs,
+              packetsLost,
+              fps,
+              quality,
+              updatedAt: new Date().toISOString(),
+            });
+            break;
+          }
+        } catch {
+          // Stats unsupported or peer transitioning
+        }
+      }
+    }, 2500);
+  }
+
+  _stopStatsPolling() {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
     }
   }
 
@@ -497,6 +564,7 @@ export class WebRTCConnection {
   close() {
     this.isClosed = true;
     this._stopPing();
+    this._stopStatsPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

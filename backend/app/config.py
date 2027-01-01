@@ -38,6 +38,9 @@ REPO_ROOT: Path = BACKEND_ROOT.parent
 CERTS_DIR: Path = Path(
     os.getenv("FRAMESEAL_CERTS_DIR", str(REPO_ROOT / "certs"))
 )
+BACKUPS_DIR: Path = Path(
+    os.getenv("FRAMESEAL_BACKUPS_DIR", str(DATA_DIR / "backups"))
+)
 FRONTEND_PORT: int = int(os.getenv("FRAMESEAL_FRONTEND_PORT", "5173"))
 
 HOST: str = os.getenv("VIDEOINTEGRITY_HOST", "127.0.0.1")
@@ -50,8 +53,29 @@ OBSERVER_SESSION_TTL_SEC: int = int(os.getenv("FRAMESEAL_OBSERVER_SESSION_TTL", 
 WS_TICKET_TTL_SEC: int = int(os.getenv("FRAMESEAL_WS_TICKET_TTL", "45"))
 OBSERVER_COOKIE_NAME: str = "fs_observer_session"
 
+MAX_JSON_BODY_BYTES: int = int(
+    os.getenv("FRAMESEAL_MAX_JSON_BODY_BYTES", str(16 * 1024 * 1024))
+)
+MAX_DEVICE_FRAME_BYTES: int = int(
+    os.getenv("FRAMESEAL_MAX_DEVICE_FRAME_BYTES", str(8 * 1024 * 1024))
+)
+MAX_DEVICE_FRAME_B64_CHARS: int = int(
+    os.getenv("FRAMESEAL_MAX_DEVICE_FRAME_B64_CHARS", "12000000")
+)
+RATE_LIMIT_ENABLED: bool = os.getenv("FRAMESEAL_RATE_LIMIT_ENABLED", "1") != "0"
+SECURITY_HEADERS_ENABLED: bool = os.getenv("FRAMESEAL_SECURITY_HEADERS", "1") != "0"
+
+_DEFAULT_CORS_ORIGINS: str = ",".join(
+    [
+        f"http://localhost:{FRONTEND_PORT}",
+        f"https://localhost:{FRONTEND_PORT}",
+        f"http://127.0.0.1:{FRONTEND_PORT}",
+        f"https://127.0.0.1:{FRONTEND_PORT}",
+    ]
+)
+
 CORS_ORIGINS: list[str] = [
     origin.strip()
-    for origin in os.getenv("VIDEOINTEGRITY_CORS_ORIGINS", "*").split(",")
+    for origin in os.getenv("VIDEOINTEGRITY_CORS_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
     if origin.strip()
 ]

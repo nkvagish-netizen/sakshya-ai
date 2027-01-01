@@ -1,0 +1,80 @@
+# SAKSHYA AI (साक्ष्य) — Docker Compose Configuration
+# Production usage:
+#   docker compose up -d --build
+# Development Vite hot-reload profile:
+#   docker compose --profile dev up -d --build
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: sakshya-backend
+    restart: unless-stopped
+    environment:
+      VIDEOINTEGRITY_HOST: "0.0.0.0"
+      VIDEOINTEGRITY_PORT: "8000"
+      VIDEOINTEGRITY_DATA_DIR: "/app/data"
+      VIDEOINTEGRITY_CORS_ORIGINS: "${VIDEOINTEGRITY_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,https://localhost:5173}"
+      FRAMESEAL_CHECKPOINT_INTERVAL: "${FRAMESEAL_CHECKPOINT_INTERVAL:-15}"
+      FRAMESEAL_STRICT_HOST_AUTH: "${FRAMESEAL_STRICT_HOST_AUTH:-1}"
+      FRAMESEAL_HOST_SECRET: "${FRAMESEAL_HOST_SECRET:-}"
+      FRAMESEAL_KEYSTORE_PASSPHRASE: "${FRAMESEAL_KEYSTORE_PASSPHRASE:-}"
+      FRAMESEAL_OBSERVER_INVITE_TTL: "${FRAMESEAL_OBSERVER_INVITE_TTL:-600}"
+      FRAMESEAL_OBSERVER_SESSION_TTL: "${FRAMESEAL_OBSERVER_SESSION_TTL:-14400}"
+      FRAMESEAL_WS_TICKET_TTL: "${FRAMESEAL_WS_TICKET_TTL:-45}"
+      FRAMESEAL_RATE_LIMIT_ENABLED: "${FRAMESEAL_RATE_LIMIT_ENABLED:-1}"
+      FRAMESEAL_SECURITY_HEADERS: "${FRAMESEAL_SECURITY_HEADERS:-1}"
+    volumes:
+      - sakshya_data:/app/data
+    ports:
+      # Bind raw backend HTTP strictly to host loopback; external access goes via frontend reverse proxy
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: sakshya-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${SAKSHYA_HTTP_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  dev-frontend:
+    image: node:20-alpine
+    profiles: ["dev"]
+    working_dir: /app/frontend
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173"
+    environment:
+      FRAMESEAL_BACKEND_URL: "http://backend:8000"
+      FRAMESEAL_FRONTEND_PORT: "5173"
+      FRAMESEAL_HTTP_ONLY: "${FRAMESEAL_HTTP_ONLY:-1}"
+    volumes:
+      - ./frontend:/app/frontend
+      - sakshya_dev_node_modules:/app/frontend/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:5173"
+
+volumes:
+  sakshya_data:
+    driver: local
+  sakshya_dev_node_modules:
+    driver: local

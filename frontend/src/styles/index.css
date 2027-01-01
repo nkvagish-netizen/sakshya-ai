@@ -14,17 +14,23 @@
   --fs-surface-2: #F1F4F9;
   --fs-surface-hover: #E6ECF6;
 
-  /* Typography Ink */
+  /* Typography Ink (WCAG AA Calibrated) */
   --fs-text: #0D131F;
-  --fs-text-muted: #4A5568;
-  --fs-text-subtle: #64748B;
+  --fs-text-muted: #3F4B5E;
+  --fs-text-subtle: #475569;
 
   /* Forensic Accent Palette */
   --fs-blue: #2879D8;
-  --fs-cyan: #087F91;
+  --fs-cyan: #0A7B8C;
   --fs-amber: #A96512;
   --fs-red: #D9364A;
   --fs-green: #16875C;
+
+  /* Radius & Elevation Scale */
+  --fs-radius-sm: 0.625rem;
+  --fs-radius-md: 0.875rem;
+  --fs-radius-lg: 1rem;
+  --fs-radius-xl: 1.25rem;
 
   /* Legacy Accent Aliases (Preserved for existing modules) */
   --fs-accent: var(--fs-cyan);
@@ -119,6 +125,12 @@
   --fs-glow-amber: 0 0 0 1px rgba(255, 180, 84, 0.24), 0 14px 32px -14px rgba(255, 180, 84, 0.2);
   --fs-glow-red: 0 0 0 1px rgba(255, 83, 100, 0.3), 0 14px 36px -14px rgba(255, 83, 100, 0.28);
   --fs-glow-green: 0 0 0 1px rgba(67, 214, 155, 0.26), 0 14px 32px -14px rgba(67, 214, 155, 0.22);
+
+  /* Radius & Elevation Scale */
+  --fs-radius-sm: 0.625rem;
+  --fs-radius-md: 0.875rem;
+  --fs-radius-lg: 1rem;
+  --fs-radius-xl: 1.25rem;
 
   /* Semantic Status Surfaces */
   --fs-success-bg: rgba(67, 214, 155, 0.1);
@@ -349,6 +361,87 @@
   .fs-touch-target {
     min-height: 40px;
     min-width: 40px;
+  }
+
+  /* Accessibility Skip Navigation Link */
+  .fs-skip-link {
+    position: fixed;
+    top: -100px;
+    left: 1rem;
+    z-index: 100;
+    padding: 0.625rem 1rem;
+    border-radius: var(--fs-radius-md);
+    background-color: var(--fs-surface);
+    color: var(--fs-text);
+    border: 1px solid var(--fs-cyan);
+    box-shadow: var(--fs-shadow-elevated);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+    font-weight: 700;
+    transition: top 0.15s ease;
+  }
+
+  .fs-skip-link:focus {
+    top: 1rem;
+  }
+
+  /* Unified Primary & Secondary Forensic Buttons (Contrast-safe in Light & Dark) */
+  .fs-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 38px;
+    padding: 0.5rem 1rem;
+    border-radius: var(--fs-radius-md);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #FFFFFF;
+    background-image: linear-gradient(110deg, var(--fs-cyan), var(--fs-blue));
+    box-shadow: var(--fs-glow-cyan);
+    transition: filter 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .dark .fs-btn-primary {
+    color: #0B0D12;
+  }
+
+  .fs-btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+    transform: translateY(-1px);
+  }
+
+  .fs-btn-primary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .fs-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    min-height: 38px;
+    padding: 0.45rem 0.9rem;
+    border-radius: var(--fs-radius-md);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+    font-weight: 600;
+    background-color: var(--fs-surface-2);
+    border: 1px solid var(--fs-border);
+    color: var(--fs-text);
+    transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+  }
+
+  .fs-btn-secondary:hover:not(:disabled) {
+    border-color: var(--fs-card-hover-border);
+    background-color: var(--fs-surface-hover);
+  }
+
+  .fs-btn-secondary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   /* Cinematic Outlined Display Typography */

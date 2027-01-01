@@ -77,4 +77,21 @@ Open **Multi-Device Wall** (`?tab=multidevice`) on Laptop 1 (`https://localhost:
 13. **Inspect the Incident:** Navigate to **Incident Forensics** (or click Investigate) to inspect expected vs. actual hashes and visual side-by-side frame diff.
 14. **Reset the Simulation:** Click **Reset Simulation & Verify Vault** on Laptop 1 (`sim_*` tables dropped cleanly; both laptops synchronize back to `INTACT`).
 15. **Verify Original Production Evidence:** Confirm `Verification Status: INTACT`, proving `chain_records`, `frame_blobs`, and `signed_checkpoints` remained 100% untouched.
-16. **End the Session:** Return to **Multi-Device Wall** and click **End Session** (`POST /api/auth/session/shutdown`). Both phones disconnect cleanly, WebRTC signaling channels close, all Observer tokens are immediately revoked, and Laptop 2 transitions to **Observer Access Ended**.
+16. **End the Session:** Return to **Multi-Device Wall** and click **End Session** (`POST /api/auth/session/shutdown`). Both phones disconnect cleanly, WebRTC signaling channels close, all Observer tokens are immediately revoked, and Laptop 2 transitions to **Observer Access Ended**. Previous session metadata remains queryable under **Persisted Live Capture Sessions** for frame inspection, replay, and bundle verification.
+
+---
+
+## 4. Multi-Browser Mode, NAT/TURN Limitations & Origin Provenance
+
+### Multi-Browser Client Mode (Up to 4 Active Cameras)
+- Any slot in **DevicePairingModal** (`Phone 1`, `Phone 2`, `Browser 3`, etc.) supports selecting **`Phone` (`mobile_camera`)** or **`Browser / Laptop` (`browser_camera`)** and opening `?token=...` on another desktop/laptop browser tab or phone on HTTPS/localhost.
+- Active live camera slots are capped at **4 concurrent paired cameras** (`HTTP 409` on overflow); disconnect or purge stale sessions before adding another camera.
+- Display names (`device_name`) are human UI labels only — device identity is bound cryptographically to server-issued `device_id`, `source_id`, and hashed `reconnect_token`.
+
+### WebRTC NAT & TURN Relay Requirements
+- **Same-Wi-Fi LAN Mode (Default):** WebRTC peers exchange host ICE candidates directly over local Wi-Fi and public Google STUN (`stun:stun.l.google.com:19302`) for NAT discovery, while signaling runs through `wss://<HOST>:5173/ws/signaling/{channel_id}` and frame ingestion runs over TLS HTTPS `POST /api/devices/{id}/frames`.
+- **Cross-Network / Internet / Symmetric-NAT Requirement:** SAKSHYA does **not** include a managed **TURN relay server** by default. Connecting cameras across isolated VLANs, cellular networks, or strict NAT firewalls requires provisioning an external TURN/TURNS relay (e.g., `coturn`) with time-limited credentials in `frontend/src/services/webrtc.js` (`RTC_CONFIG.iceServers`) and exposing the host backend behind a trusted HTTPS termination reverse proxy.
+
+### Origin Provenance Distinction
+- Live multi-device records are marked **`LIVE_CAPTURE_SESSION_BOUND`**: frame hashes, `FS1-LINK` chain records, and Ed25519 checkpoints establish integrity from the moment encoded JPEG frames enter the capture session onward.
+- Live capture from standard web browsers does **not** constitute hardware-rooted sensor attestation (e.g., TPM/Secure-Enclave pixel signing at the CMOS sensor). Do not present browser-captured live records as independently hardware-authenticated camera-origin records.

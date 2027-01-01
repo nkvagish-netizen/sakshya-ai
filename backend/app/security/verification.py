@@ -79,6 +79,7 @@ def verify_checkpoints(
     checkpoints: list[dict[str, Any]],
     public_key_pem: Optional[str],
     *,
+    trusted_keys: Optional[list[dict[str, Any]]] = None,
     checkpoint_interval: int = 15,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool]:
     """Verify Ed25519 signatures and chain-head binding for all checkpoints.
@@ -104,8 +105,12 @@ def verify_checkpoints(
         start_fid = int(cp["start_frame_id"])
         signed_head = str(cp["chain_head"])
 
-        if public_key_pem:
-            sig_ok, sig_msg = verify_checkpoint_signature_with_public_key(cp, public_key_pem)
+        if public_key_pem or trusted_keys:
+            sig_ok, sig_msg = verify_checkpoint_signature_with_public_key(
+                cp,
+                public_key_pem,
+                trusted_keys=trusted_keys,
+            )
         else:
             sig_ok = False
             sig_msg = "Trusted producer public key not provided to verifier."
@@ -192,6 +197,7 @@ def verify_chain(
     checkpoints: Optional[list[dict[str, Any]]] = None,
     public_key_pem: Optional[str] = None,
     public_key_fingerprint: Optional[str] = None,
+    trusted_keys: Optional[list[dict[str, Any]]] = None,
     expected_session_id: Optional[str] = None,
     expected_sessions_by_device: Optional[dict[str, str]] = None,
     device_id: Optional[str] = None,
@@ -536,6 +542,7 @@ def verify_chain(
             records,
             checkpoints,
             public_key_pem,
+            trusted_keys=trusted_keys,
             checkpoint_interval=checkpoint_interval,
         )
         pos_by_fid = {int(rec["frame_id"]): idx for idx, (_fp, rec) in enumerate(indexed_records)}
@@ -867,10 +874,265 @@ def verify_source_chain(
     }
 
 
+MISSING_VIOLATION_TYPES = {
+    "DELETED_RECORD",
+    "MISSING_FRAME_BYTES",
+    "STREAM_CUT_DETECTED",
+    "STREAM_INTERRUPTED",
+}
+
+MODIFIED_VIOLATION_TYPES = {
+    "FRAME_HASH_MISMATCH",
+    "DHASH_MISMATCH",
+    "CHAIN_HASH_MISMATCH",
+    "INVALID_GENESIS_LINK",
+    "BROKEN_PREVIOUS_LINK",
+    "REORDERED_RECORD",
+    "INSERTED_FAKE_FRAME",
+    "REPLAY_ATTACK_DETECTED",
+    "CHECKPOINT_SIGNATURE_INVALID",
+    "SMART_CHAIN_FORGERY",
+}
+
+
+def classify_violation_state(violation_type: str) -> str:
+    """Classify a single integrity violation cleanly into MISSING or MODIFIED."""
+    vt = str(violation_type or "").upper()
+    if vt in MISSING_VIOLATION_TYPES:
+        return "MISSING"
+    if vt in MODIFIED_VIOLATION_TYPES:
+        return "MODIFIED"
+    return "UNVERIFIABLE"
+
+
+def classify_verification_state(
+    *,
+    verdict: Optional[str] = None,
+    violations: Optional[list[dict[str, Any]]] = None,
+    error: Optional[str] = None,
+    has_trusted_reference: bool = True,
+    total_frames: int = 0,
+) -> dict[str, Any]:
+    """Map cryptographic verification outputs strictly to honest 5-state forensic labels.
+
+    Possible states:
+      - VERIFIED
+      - MODIFIED
+      - MISSING
+      - UNVERIFIABLE
+      - PROCESSING ERROR
+
+    Never classifies insufficient evidence or unreferenced media as MODIFIED.
+    """
+    if error:
+        return {
+            "verification_status": "PROCESSING ERROR",
+            "reason": str(error),
+            "insufficient_evidence": True,
+        }
+
+    v_list = violations or []
+    v_str = str(verdict or "").upper()
+
+    if v_str == "AUTHENTICITY_UNVERIFIED" or not has_trusted_reference:
+        return {
+            "verification_status": "UNVERIFIABLE",
+            "reason": (
+                "No trusted SAKSHYA baseline exists to verify prior integrity. "
+                "Insufficient evidence to classify as verified or modified."
+            ),
+            "insufficient_evidence": True,
+        }
+
+    if v_list:
+        raw_types = [str(v.get("violation_type", "")).upper() for v in v_list]
+        states = [classify_violation_state(vt) for vt in raw_types]
+        has_missing = "MISSING" in states
+        direct_content_or_sig_mods = {
+            "FRAME_HASH_MISMATCH",
+            "DHASH_MISMATCH",
+            "CHAIN_HASH_MISMATCH",
+            "INVALID_GENESIS_LINK",
+            "REORDERED_RECORD",
+            "INSERTED_FAKE_FRAME",
+            "REPLAY_ATTACK_DETECTED",
+            "CHECKPOINT_SIGNATURE_INVALID",
+            "SMART_CHAIN_FORGERY",
+        }
+        has_direct_mod = any(vt in direct_content_or_sig_mods for vt in raw_types)
+        has_modified = "MODIFIED" in states
+        first_msg = str(v_list[0].get("message") or v_list[0].get("violation_type") or "Verification failed.")
+        # Missing frames cause a downstream BROKEN_PREVIOUS_LINK on the next frame; treat pure gap sequences as MISSING.
+        if has_missing and not has_direct_mod:
+            return {
+                "verification_status": "MISSING",
+                "reason": first_msg,
+                "insufficient_evidence": False,
+            }
+        if has_modified:
+            return {
+                "verification_status": "MODIFIED",
+                "reason": first_msg,
+                "insufficient_evidence": False,
+            }
+        return {
+            "verification_status": "UNVERIFIABLE",
+            "reason": first_msg,
+            "insufficient_evidence": True,
+        }
+
+    if v_str in ("TAMPERING_DETECTED", "COMPROMISED"):
+        return {
+            "verification_status": "MODIFIED",
+            "reason": "Cryptographic integrity check reported an unspecified violation.",
+            "insufficient_evidence": False,
+        }
+
+    if total_frames <= 0:
+        return {
+            "verification_status": "UNVERIFIABLE",
+            "reason": "No sealed frames or verification evidence available yet.",
+            "insufficient_evidence": True,
+        }
+
+    return {
+        "verification_status": "VERIFIED",
+        "reason": "All inspected frames, chain links, and available signatures verified intact.",
+        "insufficient_evidence": False,
+    }
+
+
+def classify_frame_result_states(
+    records: list[dict[str, Any]],
+    *,
+    violations: Optional[list[dict[str, Any]]] = None,
+    checkpoints: Optional[list[dict[str, Any]]] = None,
+    verified: bool = True,
+    insufficient_evidence_reason: Optional[str] = None,
+) -> dict[str, dict[str, Any]]:
+    """Produce per-frame state maps: VERIFIED, MODIFIED, MISSING, or UNVERIFIABLE with explicit reason."""
+    viol_by_fid: dict[int, list[dict[str, Any]]] = {}
+    for v in violations or []:
+        fid = v.get("frame_id")
+        if fid is not None:
+            viol_by_fid.setdefault(int(fid), []).append(v)
+
+    cp_ranges = list(checkpoints or [])
+    result: dict[str, dict[str, Any]] = {}
+
+    # Track frame IDs that appear in violations even when missing from records
+    seen_fids: set[int] = set()
+    for rec in records:
+        fid = int(rec["frame_id"])
+        seen_fids.add(fid)
+        matching_cp = next(
+            (
+                c
+                for c in cp_ranges
+                if int(c.get("start_frame_id", -1)) <= fid <= int(c.get("end_frame_id", -1))
+            ),
+            None,
+        )
+        cp_num = rec.get("checkpoint_id") or (matching_cp.get("checkpoint_number") if matching_cp else None)
+        cp_sig_valid = matching_cp.get("signature_valid") if matching_cp else None
+
+        f_viols = viol_by_fid.get(fid, [])
+        if f_viols:
+            raw_types = [str(v.get("violation_type", "")).upper() for v in f_viols]
+            sub_states = [classify_violation_state(vt) for vt in raw_types]
+            has_direct_mod = any(
+                vt
+                in {
+                    "FRAME_HASH_MISMATCH",
+                    "DHASH_MISMATCH",
+                    "CHAIN_HASH_MISMATCH",
+                    "INVALID_GENESIS_LINK",
+                    "REORDERED_RECORD",
+                    "INSERTED_FAKE_FRAME",
+                    "REPLAY_ATTACK_DETECTED",
+                    "CHECKPOINT_SIGNATURE_INVALID",
+                    "SMART_CHAIN_FORGERY",
+                }
+                for vt in raw_types
+            )
+            frame_state = (
+                "MISSING"
+                if ("MISSING" in sub_states and not has_direct_mod)
+                else ("MODIFIED" if "MODIFIED" in sub_states else "UNVERIFIABLE")
+            )
+            result[str(fid)] = {
+                "frame_id": fid,
+                "result_state": frame_state,
+                "reason": str(f_viols[0].get("message") or f_viols[0].get("violation_type")),
+                "violation_type": str(f_viols[0].get("violation_type")),
+                "checkpoint_number": cp_num,
+                "checkpoint_verified": cp_sig_valid,
+            }
+        elif not verified:
+            result[str(fid)] = {
+                "frame_id": fid,
+                "result_state": "UNVERIFIABLE",
+                "reason": insufficient_evidence_reason or "Frame has not yet been cryptographically verified.",
+                "violation_type": None,
+                "checkpoint_number": cp_num,
+                "checkpoint_verified": cp_sig_valid,
+            }
+        else:
+            result[str(fid)] = {
+                "frame_id": fid,
+                "result_state": "VERIFIED",
+                "reason": "Frame SHA-256 and FS1-LINK continuity verified.",
+                "violation_type": None,
+                "checkpoint_number": cp_num,
+                "checkpoint_verified": cp_sig_valid,
+            }
+
+    for fid, f_viols in viol_by_fid.items():
+        if fid in seen_fids:
+            continue
+        sub_states = [classify_violation_state(str(v.get("violation_type", ""))) for v in f_viols]
+        frame_state = "MISSING" if "MISSING" in sub_states else ("MODIFIED" if "MODIFIED" in sub_states else "UNVERIFIABLE")
+        result[str(fid)] = {
+            "frame_id": fid,
+            "result_state": frame_state,
+            "reason": str(f_viols[0].get("message") or f_viols[0].get("violation_type")),
+            "violation_type": str(f_viols[0].get("violation_type")),
+            "checkpoint_number": None,
+            "checkpoint_verified": None,
+        }
+
+    # Explicitly register deleted/missing frame IDs referenced via DELETED_RECORD.expected
+    for v in violations or []:
+        if str(v.get("violation_type", "")).upper() == "DELETED_RECORD":
+            exp = v.get("expected")
+            act = v.get("frame_id")
+            try:
+                start_missing = int(exp) if exp is not None else None
+                end_present = int(act) if act is not None else None
+            except (TypeError, ValueError):
+                start_missing, end_present = None, None
+            if start_missing is not None and end_present is not None and start_missing < end_present:
+                for mfid in range(start_missing, end_present):
+                    if mfid not in seen_fids and str(mfid) not in result:
+                        result[str(mfid)] = {
+                            "frame_id": mfid,
+                            "result_state": "MISSING",
+                            "reason": str(v.get("message") or f"Frame #{mfid} is missing from the sequence."),
+                            "violation_type": "DELETED_RECORD",
+                            "checkpoint_number": None,
+                            "checkpoint_verified": None,
+                        }
+
+    return result
+
+
 __all__ = [
     "GENESIS_HASH",
     "VIOLATION_TYPES",
     "canonical_json",
+    "classify_frame_result_states",
+    "classify_verification_state",
+    "classify_violation_state",
     "compute_chain_hash",
     "compute_dhash",
     "compute_frame_hash",

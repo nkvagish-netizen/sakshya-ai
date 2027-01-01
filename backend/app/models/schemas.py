@@ -7,6 +7,8 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.config import MAX_DEVICE_FRAME_B64_CHARS
+
 
 class StreamState(str, Enum):
     IDLE = "IDLE"
@@ -87,6 +89,23 @@ class AnalyzeVideoMode(str, Enum):
     VERIFY_REFERENCE = "verify_reference"
     CREATE_BASELINE = "create_baseline"
     INSPECT_UNREFERENCED = "inspect_unreferenced"
+
+
+class ProcessingStatus(str, Enum):
+    UPLOADED = "UPLOADED"
+    VALIDATING = "VALIDATING"
+    PROCESSING = "PROCESSING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class InvestigationResultState(str, Enum):
+    VERIFIED = "VERIFIED"
+    MODIFIED = "MODIFIED"
+    MISSING = "MISSING"
+    UNVERIFIABLE = "UNVERIFIABLE"
+    PROCESSING_ERROR = "PROCESSING ERROR"
 
 
 class APIError(Exception):
@@ -338,10 +357,57 @@ class ExtractVideoRequest(BaseModel):
 class AnalyzeVideoRequest(BaseModel):
     mode: AnalyzeVideoMode = AnalyzeVideoMode.VERIFY_REFERENCE
     reference_id: Optional[str] = None
+    investigation_id: Optional[str] = None
     extract_fps: float = Field(default=2.0, ge=0.25, le=15.0)
     max_frames: int = Field(default=40, ge=1, le=300)
     jpeg_quality: int = Field(default=85, ge=30, le=95)
     reset_existing: bool = False
+
+
+class DuplicateCheckRequest(BaseModel):
+    filename: str
+    file_size_bytes: Optional[int] = Field(default=None, ge=0)
+    file_sha256: Optional[str] = None
+
+
+class PipelineStageItem(BaseModel):
+    id: str
+    label: str
+    status: Literal["pending", "active", "done", "error", "skipped"]
+
+
+class InvestigationSummary(BaseModel):
+    investigation_id: str
+    upload_id: Optional[str] = None
+    session_id: Optional[str] = None
+    source_id: Optional[str] = None
+    reference_id: Optional[str] = None
+    latest_job_id: Optional[str] = None
+    filename: str
+    file_fingerprint: Optional[str] = None
+    file_size_bytes: int = 0
+    media_metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+    processing_status: str = "UPLOADED"
+    current_stage: str = "file_validation"
+    pipeline_stages: list[PipelineStageItem] = Field(default_factory=list)
+    progress_percent: float = 0.0
+    frame_count: int = 0
+    verified_frames: int = 0
+    affected_frames: int = 0
+    verification_status: str = "UNVERIFIABLE"
+    verdict: Optional[str] = None
+    failure_reason: Optional[str] = None
+    mode: Optional[str] = None
+    checkpoints_count: int = 0
+    incidents_count: int = 0
+    video_stream_url: Optional[str] = None
+
+
+class InvestigationsListResponse(BaseModel):
+    total: int
+    investigations: list[InvestigationSummary]
 
 
 class AssessmentRequest(BaseModel):
@@ -374,6 +440,8 @@ class DeviceStatus(str, Enum):
 class DeviceType(str, Enum):
     LAPTOP_WEBCAM = "laptop_webcam"
     MOBILE_CAMERA = "mobile_camera"
+    BROWSER_CAMERA = "browser_camera"
+    LAPTOP_CAMERA = "laptop_camera"
     UPLOAD_FEED = "upload_feed"
     REMOTE_STREAM = "remote_stream"
 
@@ -386,6 +454,9 @@ class DeviceItem(BaseModel):
     device_type: str
     status: str
     session_id: Optional[str] = None
+    parent_session_id: Optional[str] = None
+    investigation_id: Optional[str] = None
+    origin_assurance: str = "LIVE_CAPTURE_SESSION_BOUND"
     fps: float = 0.0
     frame_count: int = 0
     last_heartbeat: str
@@ -403,8 +474,10 @@ class DevicesListResponse(BaseModel):
 
 class PairingSessionCreateRequest(BaseModel):
     device_name: Optional[str] = "Mobile Camera"
+    device_type: Literal["mobile_camera", "browser_camera", "laptop_camera"] = "mobile_camera"
     ttl_seconds: int = Field(default=300, ge=30, le=3600)
     origin_override: Optional[str] = None
+    investigation_id: Optional[str] = None
 
 
 class PairingSessionResponse(BaseModel):
@@ -413,6 +486,8 @@ class PairingSessionResponse(BaseModel):
     device_id: str
     source_id: Optional[str] = None
     device_name: str
+    device_type: str = "mobile_camera"
+    parent_session_id: Optional[str] = None
     pairing_url: str
     expires_at: str
     expires_in_sec: int
@@ -431,9 +506,13 @@ class PairingCompleteResponse(BaseModel):
     device_id: str
     source_id: str
     device_name: str
+    device_type: str = "mobile_camera"
     channel_id: str
     status: str
     session_id: str
+    parent_session_id: Optional[str] = None
+    investigation_id: Optional[str] = None
+    origin_assurance: str = "LIVE_CAPTURE_SESSION_BOUND"
     reconnect_token: str
     session_expires_at: str
     signaling_ws_url: str
@@ -457,37 +536,37 @@ class DeviceReconnectResponse(BaseModel):
 
 
 class DeviceStateUpdateRequest(BaseModel):
-    status: str
-    reconnect_token: Optional[str] = None
-    session_id: Optional[str] = None
-    last_error: Optional[str] = None
-    camera_facing: Optional[str] = None
-    webrtc_state: Optional[str] = None
+    status: str = Field(..., min_length=1, max_length=64)
+    reconnect_token: Optional[str] = Field(default=None, max_length=256)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    last_error: Optional[str] = Field(default=None, max_length=512)
+    camera_facing: Optional[str] = Field(default=None, max_length=32)
+    webrtc_state: Optional[str] = Field(default=None, max_length=64)
     available_cameras: Optional[list[dict[str, Any]]] = None
 
 
 class DeviceCommandRequest(BaseModel):
     command: Literal["start", "stop", "switch_camera"]
-    camera_facing: Optional[str] = None
+    camera_facing: Optional[str] = Field(default=None, max_length=32)
 
 
 class DeviceHeartbeatRequest(BaseModel):
-    fps: Optional[float] = 0.0
-    frame_count: Optional[int] = None
-    battery_level: Optional[float] = None
-    latency_ms: Optional[float] = None
-    reconnect_token: Optional[str] = None
+    fps: Optional[float] = Field(default=0.0, ge=0.0, le=240.0)
+    frame_count: Optional[int] = Field(default=None, ge=0)
+    battery_level: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    latency_ms: Optional[float] = Field(default=None, ge=0.0)
+    reconnect_token: Optional[str] = Field(default=None, max_length=256)
 
 
 class DeviceIngestFrameRequest(BaseModel):
-    image_base64: str
-    timestamp: Optional[str] = None
-    session_id: Optional[str] = None
-    device_id: Optional[str] = None
-    reconnect_token: Optional[str] = None
-    client_seq: Optional[int] = None
-    client_frame_hash: Optional[str] = None
-    fps: Optional[float] = None
+    image_base64: str = Field(..., min_length=4, max_length=MAX_DEVICE_FRAME_B64_CHARS)
+    timestamp: Optional[str] = Field(default=None, max_length=64)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    device_id: Optional[str] = Field(default=None, max_length=128)
+    reconnect_token: Optional[str] = Field(default=None, max_length=256)
+    client_seq: Optional[int] = Field(default=None, ge=1)
+    client_frame_hash: Optional[str] = Field(default=None, max_length=128)
+    fps: Optional[float] = Field(default=None, ge=0.0, le=240.0)
 
 
 class DeviceIngestFrameResponse(BaseModel):
@@ -510,6 +589,7 @@ class DeviceIngestFrameResponse(BaseModel):
     duplicate: bool = False
     delayed: bool = False
     missing_sequences: list[int] = Field(default_factory=list)
+    origin_assurance: str = "LIVE_CAPTURE_SESSION_BOUND"
     checkpoint_created: bool = False
     checkpoint_id: Optional[int] = None
 

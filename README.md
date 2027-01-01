@@ -1,108 +1,139 @@
-# SAKSHYA (साक्ष्य) — Cryptographic Video Integrity & Digital Forensics
+# SAKSHYA AI (साक्ष्य) — Cryptographic Video Integrity & Digital Forensics
 
 > **Every Frame Has a Story. Every Story Deserves Proof.**
+>
+> Open-source digital forensics platform combining server-side **SHA-256 frame fingerprinting**, **FS1-LINK deterministic hash chaining**, **Ed25519 checkpoint signing**, isolated tamper simulation, synchronized multi-device WebRTC capture, and independently verifiable evidence exports.
 
-**SAKSHYA (साक्ष्य)** is a real-time multi-source video integrity and digital forensics platform built on **backend-authoritative SHA-256 frame fingerprinting**, **64-bit perceptual difference hashing (`dHash`)**, **FS1-LINK cryptographic hash chaining**, **per-source independent sequence tracking**, and **Ed25519 digitally signed checkpoints** (every 15 frames).
+[![License: MIT](https://img.shields.io/badge/License-MIT-cyan.svg)](LICENSE)
 
 ---
 
-## Core Architecture
+## Live Demo & Screenshots
+
+- **Public Demo:** *Not hosted publicly — deploy locally via Windows PowerShell HTTPS or Docker Compose (placeholder: `https://demo.sakshya.example.com`).*
+- **Visual Walkthrough:**
+  - *Landing Page (3-Shape Morphing WebGL Particle Canvas & Cryptographic Pipeline Preview):* `https://localhost:5173/` *(add screenshots to `docs/assets/` before release tagging)*
+  - *Forensic Command Centre Workspace (12 Integrated Modules):* `https://localhost:5173/?tab=overview`
+
+---
+
+## Verified Capabilities
+
+- **Post-Capture Cryptographic Custody Engine:** Computes authoritative `SHA-256` digests of raw encoded frames, 64-bit `dHash` perceptual drift metrics, sequential `FS1-LINK` chains, and producer-signed `Ed25519` checkpoints every 15 frames (`key_id`, `key_version`, key rotation with `retired_verify_only` history, optional PKCS8 passphrase encryption).
+- **Unified Video Investigation Pipeline:** Streams `.mp4`, `.mov`, `.avi`, `.mkv`, and `.webm` uploads in `1 MiB` chunks up to `2 GiB`, validates MIME headers (`415`) and magic bytes (`400`), executes an 8-stage single-pass OpenCV analysis job (`create_baseline`, `verify_reference`, `inspect_unreferenced`), and classifies integrity honestly across 5 states (`VERIFIED`, `MODIFIED`, `MISSING`, `UNVERIFIABLE`, `PROCESSING ERROR`).
+- **Four-Device Live Capture & Read-Only Observer Sync:** Supports Laptop 1 Host, Laptop 2 Read-Only Observer (`obsinv_*` -> `fsobs_*` `HttpOnly` + Bearer), and Phone 1/Phone 2 WebRTC camera sources (`pair_*` QR -> `rec_*`), backed by isolated `source_chains` and `/ws/live` (`wst_*` ticket) synchronization.
+- **Forensic Exploration & Isolated Attack Lab:** Provides synchronized playback scrubbing (**Forensic Replay**), side-by-side Original vs. Received diff inspection & non-destructive cropping (**Frame Explorer**), WebGL 3D + 2D **Hash Chain Explorer**, **Signed Checkpoints**, and 7 controlled attack simulations inside isolated `sim_*` tables without altering production evidence.
+- **Portable Reports & Independent Offline Verifier:** Generates downloadable multi-page ISO PDF 1.4 reports (`GET /api/reports/export/pdf`) and `SAKSHYA-EVIDENCE-BUNDLE` (`2.0.0`) packages with SHA-256 manifests verifiable via API or standalone CLI (`python -m app.security.offline_verifier`) without trusting the UI or database.
+- **Security Hardening & Reliability:** Non-upload `16 MiB` request cap (`413`), `8 MiB` decoded frame limit, sliding-window rate limiting (`429`), directory containment checks (`CROPS_DIR`, `UPLOADS_DIR`), `SecretRedactingFilter` log sanitization, atomic WAL SQLite backups (`POST /api/system/backup` + `PRAGMA quick_check`), and structured health observability (`/api/system/health`).
+
+> **Epistemic Scope Notice:** Valid `SHA-256`, `FS1-LINK`, and `Ed25519` proofs establish integrity **from trusted sealing or baseline creation onward**. Cryptography never proves that an original physical scene filmed prior to ingestion was unstaged or authentic.
+
+---
+
+## Architecture Overview
 
 ```text
-CAMERA & MEDIA SOURCES
-  Phone 1 + Phone 2 (HTTPS QR Pairing -> WebRTC Video + Timed Sealed Frames)
-  Laptop Webcam / File Stream / Uploaded Video (MP4, MOV, AVI)
-      │
-      ▼  Backend Trusted Ingest Boundary (FastAPI + OpenCV + SQLite Vault)
-         • Client hashes NEVER trusted — SHA-256 recomputed strictly server-side
-         • frame_hash = SHA256(original_encoded_bytes)
-         • dhash      = 64-bit Perceptual Difference Hash
-         • source_chain_hash + global FS1-LINK chain digest
-         • Every 15 frames: Ed25519 Signed Checkpoint (Private Key producer-side only)
-
-ISOLATED ATTACK SIMULATION LAB (sim_* Tables)
-  7 Controlled Attack Modes executed on isolated copies — production vault stays untouched:
-  1. Pixel Manipulation       2. Frame Deletion          3. Fake Frame Insertion
-  4. Frame Swap / Reordering  5. Earlier Frame Replay    6. Chain Hash Alteration
-  7. Signed Checkpoint Alteration
-
-MULTI-LAPTOP VERIFICATION & FORENSIC WORKSPACE
-  Laptop 1 (Host + Proxy) & Laptop 2 (Secondary Viewer synced via WebSocket /ws/live)
-  12 Views: Overview • Live Surveillance • Device Manager (QR + WebRTC) • Video Verification •
-            Attack Simulation Lab • Forensic Replay • 3D Hash Chain (React Three Fiber) •
-            Frame Explorer • Signed Checkpoints • Incident Forensics • Reports • Settings
+Clients (Host Laptop · Read-Only Observer · Mobile WebRTC Cameras)
+   │  HTTPS + WSS Proxy (Vite :5173 Local Demo / Nginx :8080 Docker)
+   ▼
+FastAPI Single-Worker Server (backend/app/main.py)
+   ├── RBAC & Hardening Middleware (Size Limits, Rate Limiter, Log Redaction, CORS)
+   ├── Ingestion & Analysis Pipeline (Streaming MP4/AVI, OpenCV Decode, SHA-256, FS1-LINK)
+   ├── Cryptographic Signer & Verifier (Ed25519 Checkpoints, Offline Bundle CLI)
+   ├── Live WebSocket Hub (/ws/live) & WebRTC Signaling (/ws/signaling/{ch})
+   └── SQLite Vault (WAL Mode, Production Tables + Isolated sim_* Simulation Overlay)
 ```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete architecture diagram and module map.
 
 ---
 
-## Setup & Exact Startup Commands (Windows / PowerShell)
+## Quick Start
 
-### Prerequisites
-- Python `3.11` (`backend/.venv`)
-- Node.js `18+` & `npm`
+### Option 1 — Local Windows PowerShell (4-Device HTTPS LAN Demo)
+**Prerequisites:** Python `3.11+`, Node.js `20+`, npm
 
-### 1. Generate & Trust Local HTTPS Certificates (Required for Mobile Cameras)
-Phone browsers (`iOS Safari`, `Android Chrome`) block `getUserMedia()` camera access on plain `http://<LAN_IP>` origins.
+1. **Copy env template (optional customization):**
+   ```powershell
+   copy .env.example .env
+   ```
+2. **Backend Setup (`backend/.venv`):**
+   ```powershell
+   cd C:\VideoIntegrity\VideoIntegrity\backend
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+3. **Frontend Setup:**
+   ```powershell
+   cd C:\VideoIntegrity\VideoIntegrity\frontend
+   npm ci
+   ```
+4. **Generate HTTPS LAN Certificates & Launch Both Services:**
+   ```powershell
+   cd C:\VideoIntegrity\VideoIntegrity
+   .\scripts\check_demo_network.ps1
+   .\scripts\start_demo.ps1 -TrustLocalCA
+   ```
+   Open `https://localhost:5173` on Laptop 1. Refer to [`docs/FOUR_DEVICE_DEMO.md`](docs/FOUR_DEVICE_DEMO.md) and [`docs/MOBILE_HTTPS_SETUP.md`](docs/MOBILE_HTTPS_SETUP.md) for pairing phones and Laptop 2.
 
-Run from the repository root (`C:\VideoIntegrity\VideoIntegrity`):
-```powershell
-.\backend\.venv\Scripts\python.exe scripts\generate_https_certs.py --trust
-```
-- Creates `certs/frameseal-dev-ca.crt`, `certs/server.crt`, and `certs/server.key` with your active Wi-Fi LAN IPv4 address in X.509 SANs.
-- `--trust` adds the dev root CA into your Windows user trust store so Chrome/Edge avoid `NET::ERR_CERT_AUTHORITY_INVALID`.
-- See [Mobile HTTPS Setup Guide](docs/MOBILE_HTTPS_SETUP.md) for iOS/Android CA trust and firewall setup.
-
-### 2. Start Backend (Terminal 1 — Loopback Only by Default)
-```powershell
-cd C:\VideoIntegrity\VideoIntegrity\backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-> **Security Default:** FastAPI listens strictly on `127.0.0.1:8000` (`VIDEOINTEGRITY_HOST=127.0.0.1`) and relies on the HTTPS Vite reverse proxy on port `5173` forwarding `X-Real-IP`/`X-Forwarded-Proto`. Never expose raw HTTP port `8000` directly to public or untrusted networks. If port `8000` conflicts with Windows reserved ports (`WinError 10013`), set `$env:FRAMESEAL_BACKEND_URL="http://127.0.0.1:8001"` before `npm run dev` and launch Uvicorn on `--port 8001`.
-
-### 3. Start HTTPS Frontend & Proxy (Terminal 2) — or Use One-Command Script
-```powershell
-cd C:\VideoIntegrity\VideoIntegrity\frontend
-npm run dev
-```
-Or pre-check your LAN IP, certs & firewall and launch both services in two PowerShell terminals cleanly:
+### Option 2 — Docker Compose (Production SPA + FastAPI Stack)
 ```powershell
 cd C:\VideoIntegrity\VideoIntegrity
-.\scripts\check_demo_network.ps1
-.\scripts\start_demo.ps1 -TrustLocalCA
+copy .env.example .env
+# Edit .env and set FRAMESEAL_STRICT_HOST_AUTH=1 and FRAMESEAL_HOST_SECRET for shared deployments
+docker compose up -d --build
 ```
-- **Laptop 1 Host URL:** `https://localhost:5173` (`HOST` role — full session, capture, verification, simulation & revocation controls)
-- **Laptop 2 Observer URL:** Generate a single-use invite via **Mint & Copy Observer Invite** on Laptop 1 (`?tab=multidevice&role=observer&obs=...` -> claims a scoped `HttpOnly` + Bearer `OBSERVER` session, scrubs the URL code, enforces read-only access server-side)
-- **Phone 1 / Phone 2:** Scan single-use QR codes displayed in **Multi-Device Wall** (`https://<LAPTOP1_LAN_IP>:5173/pair?token=...` -> scoped `CAMERA_SOURCE` `reconnect_token` hashed at rest)
+- Web UI & Nginx Proxy: `http://localhost:8080`
+- Backend Loopback Health Probe: `http://127.0.0.1:8000/health`
+- Put Caddy or Nginx TLS (`https://`) in front before enabling remote mobile camera access (`getUserMedia()` requires a secure HTTPS context).
+
+---
+
+## Automated Verification & Builds
+
+- **Backend & E2E Test Suite (`71 passed`):**
+  ```powershell
+  .\backend\.venv\Scripts\python.exe -m pytest tests -v
+  ```
+- **Frontend Lint, Component Tests & Production Build (`43 files linted`, `6 tests passed`, `vite build`):**
+  ```powershell
+  cd frontend
+  npm run lint
+  npm run test
+  npm run build
+  ```
+- **Standalone Offline Evidence Verification CLI:**
+  ```powershell
+  cd backend
+  .\.venv\Scripts\python.exe -m app.security.offline_verifier ..\exported_bundle.json --json
+  ```
 
 ---
 
 ## Documentation Index
 
-- [**Four-Device Live Demonstration Guide (16-Step Choreography)**](docs/FOUR_DEVICE_DEMO.md)
-- [**Security Architecture, RBAC Roles & Environment Variables**](docs/SECURITY.md)
-- [**Mobile HTTPS & Dev CA Trust Setup**](docs/MOBILE_HTTPS_SETUP.md)
-- [**Troubleshooting & Failure Recovery**](docs/TROUBLESHOOTING.md)
-- [**API & Cryptographic Contract**](docs/API_CONTRACT.md)
+- [**System Architecture**](docs/ARCHITECTURE.md)
+- [**Deployment & Operations Guide**](docs/DEPLOYMENT.md)
+- [**REST & WebSocket API Reference**](docs/API_REFERENCE.md) & [**Core API Contract v1.0**](docs/API_CONTRACT.md)
+- [**Cryptographic Architecture & Offline Verifier**](docs/CRYPTOGRAPHIC_DESIGN.md)
+- [**Security Architecture & RBAC**](docs/SECURITY.md) & [**Threat Model**](docs/THREAT_MODEL.md)
+- [**Four-Device Live Demo Choreography**](docs/FOUR_DEVICE_DEMO.md) & [**Mobile HTTPS Setup**](docs/MOBILE_HTTPS_SETUP.md)
+- [**Troubleshooting Guide**](docs/TROUBLESHOOTING.md)
+- [**Final QA Report**](docs/FINAL_QA_REPORT.md) & [**Release Readiness Report**](docs/RELEASE_REPORT.md)
 
 ---
 
-## Automated Verification Commands
+## Known Limitations
 
-### Backend & Security Test Suite (Pytest)
-```powershell
-cd C:\VideoIntegrity\VideoIntegrity
-.\backend\.venv\Scripts\python.exe -m pytest tests -v
-```
-
-### Frontend Production Build (Vite)
-```powershell
-cd C:\VideoIntegrity\VideoIntegrity\frontend
-npm run build
-```
+- **No TURN Relay:** WebRTC uses local host candidates + public STUN; restrictive NATs / AP-isolated guest Wi-Fi networks require deploying a TURN server.
+- **Self-Signed LAN Dev CA:** Remote phones and observer browsers must manually trust or accept `certs/frameseal-dev-ca.crt` for local Wi-Fi testing.
+- **Software Key Storage:** Ed25519 signing keys reside on host disk (`KEYS_DIR`, optionally passphrase-encrypted via `FRAMESEAL_KEYSTORE_PASSPHRASE`); HSM/TPM sealing and RFC-3161 TSA timestamping are outside the current scope.
+- **Not Independently Audited:** SAKSHYA has passed internal automated engineering, security hardening, and QA verification (`71` backend tests, `6` frontend tests), and has **not** undergone external third-party security certification.
 
 ---
 
-## Known Limitations & Future Scope (Roadmap)
-- **Local Dev CA Requires Manual Trust / Browser Acceptance:** Self-signed LAN certificates (`certs/frameseal-dev-ca.crt`) are not trusted automatically by mobile or secondary devices until installed or accepted cleanly.
-- **No TURN Relay Server Configured:** WebRTC uses local LAN host candidates plus public STUN; restrictive NAT/AP-isolated Wi-Fi networks require a local router/hotspot without client isolation.
-- **Future Scope (Not Yet Implemented):** Hardware Security Module (HSM) key storage, external RFC-3161 / transparency-log timestamp anchoring, hardware-enforced mobile camera enclave signing, and multi-region cloud vault replication.
+## Contributing & License
+
+- Contributions welcome — read [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request.
+- Security researchers: follow [`.github/ISSUE_TEMPLATE/security_disclosure.md`](.github/ISSUE_TEMPLATE/security_disclosure.md) and **never** post private keys or credentials in public issues.
+- Licensed under the **MIT License** — see [`LICENSE`](LICENSE).

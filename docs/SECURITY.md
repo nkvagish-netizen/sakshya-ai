@@ -34,17 +34,26 @@ SAKSHYA enforces role authorization strictly on the FastAPI backend (`backend/ap
 | :--- | :--- | :--- |
 | `VIDEOINTEGRITY_HOST` | `127.0.0.1` | FastAPI listen interface. Keep `127.0.0.1` behind the HTTPS Vite proxy unless a hardened reverse proxy fronts it. |
 | `VIDEOINTEGRITY_PORT` | `8000` | FastAPI backend HTTP port. |
-| `VIDEOINTEGRITY_DATA_DIR` | `backend/data` | SQLite DB, keys, uploads, crops base directory. |
+| `VIDEOINTEGRITY_CORS_ORIGINS` | `localhost:5173`, `127.0.0.1:5173` (http/https) | Comma-separated CORS allowlist (no wildcard `*` by default). |
+| `VIDEOINTEGRITY_DATA_DIR` | `backend/data` | SQLite DB, keys, uploads, crops, backups base directory. |
 | `VIDEOINTEGRITY_DB_PATH` | `backend/data/videointegrity.db` | SQLite vault database path. |
 | `FRAMESEAL_KEYS_DIR` | `backend/data/keys` | Ed25519 producer keypair directory. |
+| `FRAMESEAL_BACKUPS_DIR` | `backend/data/backups` | Verified online SQLite backup destination directory (`POST /api/system/backup`). |
+| `FRAMESEAL_KEYSTORE_PASSPHRASE` | *(unset)* | Optional passphrase encrypting `producer_ed25519.pem` on disk. |
 | `FRAMESEAL_CHECKPOINT_INTERVAL` | `15` | Frames between signed Ed25519 checkpoints. |
 | `FRAMESEAL_STRICT_HOST_AUTH` | `0` | Set to `1` to require explicit `Authorization: Bearer fshost_...` even from loopback clients (`127.0.0.1`). |
 | `FRAMESEAL_HOST_SECRET` | *(unset)* | Optional static Host Bearer secret for CI/automation (if set, accepted alongside `fshost_*` tokens). |
 | `FRAMESEAL_OBSERVER_INVITE_TTL` | `600` | Single-use Observer invite code TTL in seconds. |
 | `FRAMESEAL_OBSERVER_SESSION_TTL` | `14400` | Observer authorized session TTL in seconds (4 hours). |
 | `FRAMESEAL_WS_TICKET_TTL` | `45` | Single-use WebSocket upgrade ticket TTL in seconds. |
+| `FRAMESEAL_MAX_JSON_BODY_BYTES` | `16777216` (16 MiB) | Maximum `Content-Length` allowed on non-upload HTTP endpoints before `413` rejection. |
+| `FRAMESEAL_MAX_DEVICE_FRAME_BYTES` | `8388608` (8 MiB) | Maximum decoded byte size per mobile frame ingestion request (`413` on overflow). |
+| `FRAMESEAL_RATE_LIMIT_ENABLED` | `1` | Set to `0` only if disabling per-IP sliding-window API rate limits for isolated load tests. |
+| `FRAMESEAL_SECURITY_HEADERS` | `1` | Set to `0` to disable defensive HTTP security headers (`nosniff`, `SAMEORIGIN`, `no-referrer`). |
 | `FRAMESEAL_BACKEND_URL` | `http://127.0.0.1:8000` | Frontend Vite proxy target backend URL. |
 | `FRAMESEAL_HTTP_ONLY` | *(unset)* | Set to `1` ONLY for local single-machine automated testing; phones over Wi-Fi require HTTPS (`server.crt`/`server.key`). |
+
+See [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for the full asset inventory, trust boundaries, threat actors, attack surfaces, and residual risks (including explicit non-certification status).
 
 ---
 

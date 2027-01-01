@@ -93,7 +93,9 @@ export function LandingHeader({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [activeHref, setActiveHref] = useState('#home');
   const drawerRef = useRef(null);
+  const menuBtnRef = useRef(null);
   const drawerItemsRef = useRef([]);
 
   useEffect(() => {
@@ -104,9 +106,29 @@ export function LandingHeader({
   }, []);
 
   useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return undefined;
+    const ids = ['home', 'technology', 'security', 'capabilities'];
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+        if (visible[0]?.target?.id) {
+          setActiveHref(`#${visible[0].target.id}`);
+        }
+      },
+      { threshold: [0.25, 0.55] }
+    );
+    ids.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) observer.observe(el);
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === 'Escape' && menuOpen) {
         setMenuOpen(false);
+        menuBtnRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -163,6 +185,9 @@ export function LandingHeader({
 
   return (
     <>
+      <a href="#main-landing-content" className="fs-skip-link">
+        Skip to main content
+      </a>
       <header
         ref={headerRef}
         className="fixed top-0 left-0 right-0 z-40 transition-colors duration-300 will-change-transform"
@@ -183,21 +208,32 @@ export function LandingHeader({
           {/* Desktop Right Navigation */}
           <div className="flex items-center gap-3 sm:gap-6">
             <nav aria-label="Landing Navigation" className="hidden lg:flex items-center gap-7 text-xs font-mono tracking-[0.14em] uppercase">
-              {NAV_LINKS.map((item) => (
-                <a
-                  key={item.href}
-                  href={item.href}
-                  data-cursor="sm"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    scrollToSection(item.href);
-                  }}
-                  className="transition-colors duration-200 hover:text-[var(--fs-cyan)]"
-                  style={{ color: isDark ? 'rgba(243,245,250,0.78)' : '#334155' }}
-                >
-                  {item.label}
-                </a>
-              ))}
+              {NAV_LINKS.map((item) => {
+                const isActive = activeHref === item.href;
+                return (
+                  <a
+                    key={item.href}
+                    href={item.href}
+                    data-cursor="sm"
+                    aria-current={isActive ? 'location' : undefined}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      scrollToSection(item.href);
+                    }}
+                    className="transition-colors duration-200 hover:text-[var(--fs-cyan)] relative py-1"
+                    style={{
+                      color: isActive
+                        ? 'var(--fs-cyan)'
+                        : isDark
+                        ? 'rgba(243,245,250,0.78)'
+                        : '#334155',
+                      fontWeight: isActive ? 700 : 500,
+                    }}
+                  >
+                    {item.label}
+                  </a>
+                );
+              })}
             </nav>
 
             <div className="hidden sm:block">
@@ -221,6 +257,7 @@ export function LandingHeader({
             </button>
 
             <button
+              ref={menuBtnRef}
               type="button"
               data-cursor="sm"
               onClick={() => setMenuOpen((prev) => !prev)}
@@ -346,7 +383,7 @@ export function LandingHeader({
               className="w-full py-4 px-6 rounded-full font-mono font-bold text-xs tracking-[0.16em] uppercase flex items-center justify-center gap-2 transition-all hover:brightness-110"
               style={{
                 backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
-                color: '#0B0D12',
+                color: isDark ? '#0B0D12' : '#FFFFFF',
               }}
             >
               <span>Open SAKSHYA Command Centre</span>

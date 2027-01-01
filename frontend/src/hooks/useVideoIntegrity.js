@@ -27,6 +27,7 @@ export function useVideoIntegrity({
   authReady = true,
   authRole = 'host',
   onAuthRevoked = null,
+  initialInvestigationId = null,
 } = {}) {
   const [wsState, setWsState] = useState(socketService.getConnectionState());
 
@@ -65,6 +66,9 @@ export function useVideoIntegrity({
   const [uploadedVideos, setUploadedVideos] = useState([]);
   const [trustedReferences, setTrustedReferences] = useState([]);
   const [verificationHistory, setVerificationHistory] = useState([]);
+  const [investigations, setInvestigations] = useState([]);
+  const [activeInvestigationId, setActiveInvestigationId] = useState(initialInvestigationId || null);
+  const [activeInvestigation, setActiveInvestigation] = useState(null);
   const [uploadProgress, setUploadProgress] = useState(null);
   const [verificationReport, setVerificationReport] = useState(null);
   const [tamperAlert, setTamperAlert] = useState(null);
@@ -203,6 +207,77 @@ export function useVideoIntegrity({
     }
   }, []);
 
+  const refreshActiveInvestigation = useCallback(async (targetId) => {
+    if (!targetId) {
+      setActiveInvestigation(null);
+      return null;
+    }
+    try {
+      const detail = await api.getInvestigation(targetId);
+      setActiveInvestigation(detail || null);
+      return detail || null;
+    } catch (err) {
+      console.warn('Failed to load investigation detail:', err);
+      return null;
+    }
+  }, []);
+
+  const selectInvestigation = useCallback(
+    async (invId, { hydrate = true } = {}) => {
+      const normalized = invId ? String(invId) : null;
+      setActiveInvestigationId(normalized);
+      if (!normalized) {
+        setActiveInvestigation(null);
+        return null;
+      }
+      if (hydrate) {
+        return await refreshActiveInvestigation(normalized);
+      }
+      return null;
+    },
+    [refreshActiveInvestigation]
+  );
+
+  const refreshInvestigations = useCallback(async (preferredId = null) => {
+    try {
+      const data = await api.listInvestigations(50);
+      if (data && Array.isArray(data.investigations)) {
+        setInvestigations(data.investigations);
+        const target = preferredId || activeInvestigationId;
+        if (target) {
+          await refreshActiveInvestigation(target);
+        } else if (data.investigations.length > 0) {
+          const latestId = data.investigations[0].investigation_id;
+          setActiveInvestigationId(latestId);
+          await refreshActiveInvestigation(latestId);
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to refresh investigations:', err);
+    }
+  }, [activeInvestigationId, refreshActiveInvestigation]);
+
+  const verifyActiveInvestigation = useCallback(async (targetId = null) => {
+    const id = targetId || activeInvestigationId;
+    if (!id) return null;
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const detail = await api.verifyInvestigation(id);
+      setActiveInvestigation(detail);
+      if (detail?.verification_report) {
+        setVerificationReport(detail.verification_report);
+      }
+      await Promise.all([refreshInvestigations(id), refreshCheckpoints(), refreshIncidents(), refreshSources()]);
+      return detail;
+    } catch (err) {
+      setErrorMessage(err.message || 'Investigation verification failed');
+      throw err;
+    } finally {
+      setIsLoading(false);
+    }
+  }, [activeInvestigationId, refreshCheckpoints, refreshIncidents, refreshInvestigations, refreshSources]);
+
   const refreshStreamStatus = useCallback(async () => {
     try {
       const status = await api.getStreamStatus();
@@ -266,6 +341,7 @@ export function useVideoIntegrity({
         refreshUploads(),
         refreshReferences(),
         refreshVerificationHistory(),
+        refreshInvestigations(),
         refreshOperationalHealth(),
         refreshObservers(),
       ]);
@@ -282,6 +358,7 @@ export function useVideoIntegrity({
     refreshCheckpoints,
     refreshDevices,
     refreshIncidents,
+    refreshInvestigations,
     refreshObservers,
     refreshOperationalHealth,
     refreshReferences,
@@ -558,6 +635,9 @@ export function useVideoIntegrity({
     // 7. processing_progress
     const unsubProgress = socketService.subscribe(WS_EVENTS.PROCESSING_PROGRESS, (prog) => {
       setUploadProgress(prog);
+      if (prog?.investigation_id && prog.investigation_id !== activeInvestigationId) {
+        setActiveInvestigationId(prog.investigation_id);
+      }
       if (prog.status === 'COMPLETED' || prog.status === 'ERROR' || prog.status === 'CANCELLED') {
         hydrateFromBackend();
       }
@@ -874,6 +954,9 @@ export function useVideoIntegrity({
         setIncidents([]);
         setTrustedReferences([]);
         setVerificationHistory([]);
+        setInvestigations([]);
+        setActiveInvestigationId(null);
+        setActiveInvestigation(null);
         setSources([]);
         setSimulationHistory([]);
       }
@@ -957,6 +1040,9 @@ export function useVideoIntegrity({
     uploadedVideos,
     trustedReferences,
     verificationHistory,
+    investigations,
+    activeInvestigationId,
+    activeInvestigation,
     uploadProgress,
     setUploadProgress,
     verificationReport,
@@ -996,6 +1082,10 @@ export function useVideoIntegrity({
     refreshUploads,
     refreshReferences,
     refreshVerificationHistory,
+    refreshInvestigations,
+    refreshActiveInvestigation,
+    selectInvestigation,
+    verifyActiveInvestigation,
     hydrateFromBackend,
   };
 }

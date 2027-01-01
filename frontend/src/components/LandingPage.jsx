@@ -87,13 +87,14 @@ const MARQUEE_ROWS = [
 ];
 
 const WORKSPACE_ENTRY_ROWS = [
-  { id: 'overview', label: 'SAKSHYA Command Centre', sub: 'System health, live metrics & telemetry' },
-  { id: 'live', label: 'Live Monitor', sub: 'Real-time frame sealing & chain audit' },
-  { id: 'multidevice', label: 'Multi-Device Wall', sub: 'Phone QR pairing, WebRTC & read-only observer' },
-  { id: 'upload', label: 'Video Analysis', sub: 'Trusted-reference verification & baseline creation' },
+  { id: 'overview', label: 'SAKSHYA Command Centre', sub: 'System health, persisted investigations & telemetry' },
+  { id: 'upload', label: 'Video Ingestion & Verification', sub: 'Magic-byte validation, SHA-256 baseline & 8-stage pipeline' },
+  { id: 'explorer', label: 'Frame Explorer & Inspector', sub: 'Per-frame hashes, chain continuity, diffs & seeking' },
+  { id: 'replay', label: 'Forensic Replay', sub: 'Synchronized video scrubbing & violation markers' },
   { id: 'chain', label: '3D Hash Chain Explorer', sub: 'Interactive WebGL FS1-LINK sequence graph' },
+  { id: 'checkpoints', label: 'Ed25519 Signed Checkpoints', sub: 'Asymmetric signature verification & history anchors' },
+  { id: 'multidevice', label: 'Multi-Device Wall', sub: 'Phone QR pairing, WebRTC & read-only observer' },
   { id: 'attack-lab', label: 'Attack Simulation Lab', sub: 'Isolated 7-vector tamper testing & recovery' },
-  { id: 'replay', label: 'Forensic Replay', sub: 'Frame-accurate incident scrubbing & inspection' },
 ];
 
 const HERO_DESCRIPTION =
@@ -305,6 +306,8 @@ export function LandingPage({
   checkpoints = [],
   verificationReport = null,
   backendStatus = 'checking',
+  investigations = [],
+  activeInvestigation = null,
 }) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
@@ -342,6 +345,7 @@ export function LandingPage({
   const [loaderDone, setLoaderDone] = useState(prefersReducedMotion);
   const loaderDoneRef = useRef(prefersReducedMotion);
   const [particleCountLabel, setParticleCountLabel] = useState(60000);
+  const [selectedStageNum, setSelectedStageNum] = useState('01');
 
   useEffect(() => {
     loaderDoneRef.current = loaderDone;
@@ -739,7 +743,7 @@ export function LandingPage({
         onLaunchDashboard={onLaunchDashboard}
       />
 
-      <main className="relative z-10">
+      <main id="main-landing-content" tabIndex={-1} className="relative z-10 focus:outline-none">
         {/* ================================================================
             SECTION ONE — HERO (#home)
            ================================================================ */}
@@ -880,7 +884,7 @@ export function LandingPage({
                   className="px-6 py-3.5 rounded-full font-mono text-xs font-bold uppercase tracking-[0.14em] inline-flex items-center gap-2.5 transition-all duration-300 hover:brightness-110 hover:-translate-y-0.5 fs-touch-target"
                   style={{
                     backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
-                    color: '#0B0D12',
+                    color: isDark ? '#0B0D12' : '#FFFFFF',
                     boxShadow: 'var(--fs-glow-cyan)',
                   }}
                 >
@@ -1023,6 +1027,79 @@ export function LandingPage({
                 </button>
               ))}
             </div>
+
+            {/* Interactive Architecture & Live Cryptographic Workflow Preview */}
+            {(() => {
+              const stageStage = TECH_COLUMNS.find((c) => c.num === selectedStageNum) || TECH_COLUMNS[0];
+              const frameCount = streamState?.frames_captured || 0;
+              const cpCount = checkpoints?.length || streamState?.checkpoints_count || 0;
+              const stageTelemetry =
+                stageStage.num === '01'
+                  ? `Active Sources: ${activeSourcesCount} streaming · ${connectedDevicesCount} device(s) paired · Mode: ${streamState?.status || 'IDLE'}`
+                  : stageStage.num === '02'
+                  ? hasLiveFrame
+                    ? `Latest Frame #${latestFrame.frame_id} SHA-256: ${latestFrame.frame_hash}`
+                    : `Container & Frame SHA-256: 64-char hex digest computed server-side (${frameCount} sealed in vault)`
+                  : stageStage.num === '03'
+                  ? hasLiveFrame
+                    ? `FS1-LINK Chain Head (#${latestFrame.frame_id}): ${latestFrame.chain_hash}`
+                    : `FS1-LINK Deterministic Ordering: SHA256(frame_hash || prev_chain_hash || frame_id || timestamp)`
+                  : publicKeyInfo?.public_key_fingerprint
+                  ? `Ed25519 Fingerprint ${publicKeyInfo.public_key_fingerprint.slice(0, 16)}… · ${cpCount} signed checkpoint(s) · Status: ${systemStatus.label}`
+                  : `Ed25519 Signed Checkpoints: Periodic 15-frame anchors independently verifiable via public key`;
+
+              return (
+                <div
+                  className="rounded-2xl border p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 font-mono text-xs"
+                  style={{
+                    backgroundColor: isDark ? 'rgba(18, 21, 29, 0.72)' : 'rgba(255, 255, 255, 0.85)',
+                    borderColor: 'var(--fs-border-strong)',
+                    backdropFilter: 'blur(12px)',
+                  }}
+                >
+                  <div className="space-y-2 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Cryptographic Workflow Stages">
+                      {TECH_COLUMNS.map((st) => {
+                        const active = st.num === stageStage.num;
+                        return (
+                          <button
+                            key={st.num}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setSelectedStageNum(st.num)}
+                            className="px-3 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors"
+                            style={{
+                              backgroundColor: active ? 'var(--fs-accent-soft)' : 'transparent',
+                              borderColor: active ? 'var(--fs-cyan)' : 'var(--fs-border)',
+                              color: active ? 'var(--fs-cyan)' : 'var(--fs-text-muted)',
+                            }}
+                          >
+                            {st.num}. {st.title}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="text-[11px] fs-text-muted break-all leading-relaxed pt-1">
+                      <span className="font-bold mr-1.5" style={{ color: 'var(--fs-text)' }}>
+                        [{stageStage.tag}]
+                      </span>
+                      {stageTelemetry}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-cursor="md"
+                    onClick={() => onLaunchDashboard(stageStage.tab)}
+                    className="fs-btn-secondary shrink-0 whitespace-nowrap"
+                  >
+                    <span>Inspect {stageStage.title}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         </section>
 
@@ -1239,7 +1316,7 @@ export function LandingPage({
                 INSPECT LIVE EVIDENCE.
               </h2>
               <p className="text-sm sm:text-base fs-text-muted max-w-md">
-                Enter the SAKSHYA Command Centre to manage paired camera nodes ({connectedDevicesCount} online), verify signed checkpoints, or run isolated tampering simulations safely without modifying original vault frames.
+                Enter the SAKSHYA Command Centre to manage paired camera nodes ({connectedDevicesCount} online), resume persisted investigations ({investigations.length} recorded{activeInvestigation ? ` · latest ${activeInvestigation.verification_status}` : ''}), verify signed checkpoints, or run isolated tampering simulations safely.
               </p>
               <div className="flex flex-wrap gap-3 pt-2">
                 <button
@@ -1250,7 +1327,7 @@ export function LandingPage({
                   className="px-6 py-3.5 rounded-full font-mono text-xs font-bold uppercase tracking-[0.14em] inline-flex items-center gap-2.5 transition-all hover:brightness-110 fs-touch-target"
                   style={{
                     backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))',
-                    color: '#0B0D12',
+                    color: isDark ? '#0B0D12' : '#FFFFFF',
                     boxShadow: 'var(--fs-glow-cyan)',
                   }}
                 >
@@ -1304,10 +1381,72 @@ export function LandingPage({
       </main>
 
       <footer
-        className="relative z-10 border-t py-8 px-4 sm:px-8"
-        style={{ borderColor: 'var(--fs-border)' }}
+        className="relative z-10 border-t py-10 px-4 sm:px-8"
+        style={{
+          borderColor: 'var(--fs-border)',
+          backgroundColor: isDark ? 'rgba(11, 13, 18, 0.72)' : 'rgba(241, 244, 249, 0.78)',
+          backdropFilter: 'blur(10px)',
+        }}
       >
-        <div className="max-w-[1480px] mx-auto flex flex-wrap items-center justify-between gap-4 font-mono text-[11px] tracking-[0.14em] uppercase fs-text-muted">
+        <div className="max-w-[1480px] mx-auto grid grid-cols-1 md:grid-cols-12 gap-8 pb-8 border-b fs-divider">
+          <div className="md:col-span-5 space-y-2.5">
+            <div className="flex items-center gap-2 font-display font-bold text-base tracking-[0.14em]">
+              <span>
+                SAKS<span style={{ color: 'var(--fs-cyan)' }}>HYA</span>
+              </span>
+              <span
+                className="text-[10px] font-mono px-1.5 py-0.5 rounded border"
+                style={{
+                  backgroundColor: 'var(--fs-accent-soft)',
+                  borderColor: 'var(--fs-glass-border)',
+                  color: 'var(--fs-cyan)',
+                }}
+              >
+                साक्ष्य
+              </span>
+            </div>
+            <p className="text-xs fs-text-muted max-w-md leading-relaxed">
+              Every Frame Has a Story. Every Story Deserves Proof. Cryptographic chain custody, server-enforced RBAC, and isolated forensic verification.
+            </p>
+          </div>
+
+          <div className="md:col-span-4 space-y-2 font-mono text-xs">
+            <div className="text-[10px] uppercase tracking-[0.18em] fs-text-subtle font-bold">
+              Operations Console
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                { tab: 'overview', label: 'Dashboard Overview' },
+                { tab: 'upload', label: 'Video Analysis' },
+                { tab: 'multidevice', label: 'Multi-Device Wall' },
+                { tab: 'chain', label: '3D Hash Chain' },
+                { tab: 'checkpoints', label: 'Signed Checkpoints' },
+                { tab: 'reports', label: 'Forensic Reports' },
+              ].map((link) => (
+                <button
+                  key={link.tab}
+                  type="button"
+                  onClick={() => onLaunchDashboard(link.tab)}
+                  className="text-left fs-text-muted hover:text-[var(--fs-cyan)] transition-colors py-0.5"
+                >
+                  {link.label} →
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="md:col-span-3 space-y-2 font-mono text-[11px]">
+            <div className="text-[10px] uppercase tracking-[0.18em] fs-text-subtle font-bold">
+              Verification Scope
+            </div>
+            <p className="fs-text-muted leading-relaxed">
+              SHA-256 + FS1-LINK + Ed25519 verify integrity from trusted sealing onward. System Status:{' '}
+              <strong style={{ color: systemStatus.textColor }}>{systemStatus.label}</strong>
+            </p>
+          </div>
+        </div>
+
+        <div className="max-w-[1480px] mx-auto pt-5 flex flex-wrap items-center justify-between gap-4 font-mono text-[11px] tracking-[0.14em] uppercase fs-text-subtle">
           <span>SAKSHYA (साक्ष्य) // CRYPTOGRAPHIC VIDEO INTEGRITY PLATFORM</span>
           <span>EVERY FRAME HAS A STORY. EVERY STORY DESERVES PROOF.</span>
         </div>

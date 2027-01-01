@@ -1,10 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
+  FileCheck2,
+  History,
   Info,
   Key,
   Link2,
@@ -14,6 +17,8 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
+  Upload,
 } from 'lucide-react';
 import * as api from '../../services/api';
 import {
@@ -73,6 +78,7 @@ export function CheckpointsView({
   incidents = [],
   chainRecords = [],
   backendStatus = 'connected',
+  activeInvestigation = null,
   onRefresh,
   onInspectFrame = null,
   readOnly = false,
@@ -86,8 +92,32 @@ export function CheckpointsView({
   const [expandedCpNum, setExpandedCpNum] = useState(null);
   const [selectedCpNum, setSelectedCpNum] = useState(null);
   const [showPublicKeyPem, setShowPublicKeyPem] = useState(true);
+  const [verificationHistory, setVerificationHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
+  const [bundleError, setBundleError] = useState(null);
+  const [offlineVerifying, setOfflineVerifying] = useState(false);
+  const [offlineResult, setOfflineResult] = useState(null);
+  const bundleInputRef = useRef(null);
 
   const displayCheckpoints = verifySummary?.checkpoints || checkpoints || [];
+
+  const loadHistory = async () => {
+    if (backendStatus === 'unavailable') return;
+    setHistoryLoading(true);
+    try {
+      const res = await api.getCheckpointHistory(20);
+      setVerificationHistory(res?.history || []);
+    } catch {
+      // Non-fatal read
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadHistory();
+  }, [backendStatus, checkpoints.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleVerify = async () => {
     if (readOnly) return;
@@ -96,11 +126,57 @@ export function CheckpointsView({
     try {
       const res = await api.verifyCheckpoints();
       setVerifySummary(res);
+      await loadHistory();
       await onRefresh?.();
     } catch (err) {
       setVerifyError(err.message || 'Checkpoint signature verification failed.');
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleExportEvidenceBundle = async () => {
+    setExportingBundle(true);
+    setBundleError(null);
+    try {
+      const pkg = await api.exportEvidencePackage({
+        investigationId: activeInvestigation?.investigation_id || null,
+        sessionId: activeInvestigation?.session_id || null,
+        includeFrames: true,
+      });
+      const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const tag = activeInvestigation?.investigation_id || pkg?.session_id || 'session';
+      a.href = url;
+      a.download = `sakshya_evidence_bundle_${tag}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setBundleError(err.message || 'Failed to export portable evidence package.');
+    } finally {
+      setExportingBundle(false);
+    }
+  };
+
+  const handleVerifyUploadedBundle = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || readOnly) return;
+    setOfflineVerifying(true);
+    setBundleError(null);
+    setOfflineResult(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api.verifyEvidencePackage(parsed);
+      setOfflineResult(res);
+    } catch (err) {
+      setBundleError(err.message || 'Failed to parse or verify exported evidence package.');
+    } finally {
+      setOfflineVerifying(false);
+      if (bundleInputRef.current) bundleInputRef.current.value = '';
     }
   };
 
@@ -139,12 +215,20 @@ export function CheckpointsView({
   }, [displayCheckpoints]);
 
   const filteredCheckpoints = useMemo(() => {
+    const targetInvSession =
+      sourceFilter === 'ALL' &&
+      activeInvestigation?.session_id &&
+      displayCheckpoints.some((cp) => cp.session_id === activeInvestigation.session_id)
+        ? activeInvestigation.session_id
+        : null;
+
     return displayCheckpoints.filter((cp) => {
       const status = normalizeCryptoStatus({ backendStatus, checkpoint: cp }).status;
       if (statusFilter === 'VERIFIED' && status !== 'VERIFIED') return false;
       if (statusFilter === 'FAILED' && status !== 'FAILED') return false;
       if (statusFilter === 'PENDING' && status !== 'PENDING') return false;
 
+      if (targetInvSession && cp.session_id !== targetInvSession) return false;
       if (sourceFilter !== 'ALL' && cp.session_id !== sourceFilter) return false;
 
       if (searchTerm.trim()) {
@@ -250,7 +334,7 @@ export function CheckpointsView({
           unavailable={!publicKeyInfo && backendStatus === 'unavailable'}
           tone="green"
           icon={Shield}
-          sub="Public key only (private key isolated)"
+          sub={`Key v${publicKeyInfo?.key_version || 1} · Private key isolated`}
         />
       </div>
 
@@ -508,7 +592,9 @@ export function CheckpointsView({
                         >
                           {cp.chain_head}
                         </td>
-                        <td className="py-3 px-4 whitespace-nowrap">{cp.algorithm || 'Ed25519'}</td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {cp.algorithm || 'Ed25519'} · v{cp.key_version || 1}
+                        </td>
                         <td className="py-3 px-4 whitespace-nowrap">
                           <StatusIndicator label={sigLabel} tone={st.tone} pulse={st.pulse} size="xs" />
                         </td>
@@ -647,6 +733,181 @@ export function CheckpointsView({
             </div>
           </div>
         )}
+      </DashboardPanel>
+
+      {/* Checkpoint Verification History Audit Log */}
+      <DashboardPanel
+        title="Checkpoint Verification History"
+        subtitle="Persisted Ed25519 verification audit runs (signature & chain-head checks)"
+        icon={History}
+        actions={
+          <button
+            type="button"
+            onClick={loadHistory}
+            disabled={historyLoading || backendStatus === 'unavailable'}
+            className="px-2.5 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[11px] font-mono font-semibold inline-flex items-center gap-1 disabled:opacity-45"
+          >
+            <RotateCw className={`w-3 h-3 ${historyLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        }
+      >
+        {verificationHistory.length === 0 ? (
+          <EmptyState
+            compact
+            icon={History}
+            title="No Verification Runs Recorded Yet"
+            description="Run 'Verify Checkpoint Signatures' to execute Ed25519 public-key validation and persist a verifiable audit entry."
+          />
+        ) : (
+          <div className="overflow-x-auto max-h-64 overflow-y-auto">
+            <table className="w-full text-left font-mono text-xs border-collapse">
+              <thead>
+                <tr
+                  className="text-[10px] uppercase fs-text-subtle border-b fs-divider"
+                  style={{ backgroundColor: 'var(--fs-surface-2)' }}
+                >
+                  <th className="py-2.5 px-3">Run ID</th>
+                  <th className="py-2.5 px-3">Verified At (UTC)</th>
+                  <th className="py-2.5 px-3">Key / Ver</th>
+                  <th className="py-2.5 px-3">Count</th>
+                  <th className="py-2.5 px-3">Outcome</th>
+                  <th className="py-2.5 px-3">Summary</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y fs-divider">
+                {verificationHistory.map((item) => {
+                  const ok = item.all_signatures_valid && item.all_heads_consistent;
+                  return (
+                    <tr key={item.verification_id} className="hover:bg-[var(--fs-surface-2)] transition-colors">
+                      <td className="py-2.5 px-3 font-bold" style={{ color: 'var(--fs-cyan)' }}>
+                        {item.verification_id}
+                      </td>
+                      <td className="py-2.5 px-3 fs-text-muted text-[11px] whitespace-nowrap">
+                        {(item.verified_at || '').replace('T', ' ').replace('Z', '')}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {item.key_id || '--'} (v{item.key_version || 1})
+                      </td>
+                      <td className="py-2.5 px-3">{item.total_checkpoints}</td>
+                      <td className="py-2.5 px-3">
+                        <StatusIndicator
+                          label={ok ? 'VERIFIED' : 'FAILED'}
+                          tone={ok ? 'green' : 'red'}
+                          size="xs"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-[11px] fs-text-muted">{item.summary}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </DashboardPanel>
+
+      {/* Portable Evidence Bundle Export & Independent Verifier */}
+      <DashboardPanel
+        title="Portable Evidence Export & Independent Verification"
+        subtitle="Export SAKSHYA-EVIDENCE-BUNDLE v2.0.0 (public keys ONLY) for UI-independent verification"
+        icon={FileCheck2}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportEvidenceBundle}
+              disabled={exportingBundle || backendStatus === 'unavailable'}
+              className="px-3 py-1.5 rounded-xl font-mono font-bold text-xs inline-flex items-center gap-1.5 fs-surface-2 hover:border-[var(--fs-card-hover-border)] disabled:opacity-45"
+            >
+              <Download className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
+              <span>{exportingBundle ? 'Exporting Bundle...' : 'Export Evidence Bundle'}</span>
+            </button>
+            {!readOnly && (
+              <>
+                <input
+                  ref={bundleInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleVerifyUploadedBundle}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => bundleInputRef.current?.click()}
+                  disabled={offlineVerifying || backendStatus === 'unavailable'}
+                  className="px-3 py-1.5 rounded-xl font-mono font-bold text-xs inline-flex items-center gap-1.5 text-white dark:text-[#0B0D12] disabled:opacity-45"
+                  style={{ backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))' }}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{offlineVerifying ? 'Verifying Bundle...' : 'Verify Exported Bundle'}</span>
+                </button>
+              </>
+            )}
+          </div>
+        }
+      >
+        <div className="space-y-3 font-mono text-xs">
+          <div
+            className="p-3 rounded-xl border fs-divider flex flex-wrap items-center justify-between gap-2 text-[11px]"
+            style={{ backgroundColor: 'var(--fs-surface-2)' }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Terminal className="w-4 h-4 shrink-0" style={{ color: 'var(--fs-cyan)' }} />
+              <span className="truncate">
+                Standalone CLI: <code className="font-bold">python -m app.security.offline_verifier sakshya_evidence_bundle.json</code>
+              </span>
+            </div>
+            <CopyButton
+              value="python -m app.security.offline_verifier sakshya_evidence_bundle.json"
+              label="Copy CLI"
+            />
+          </div>
+
+          {bundleError && <div className="fs-alert-danger p-3 text-xs">{bundleError}</div>}
+
+          {offlineResult && (
+            <div className="space-y-3 pt-1">
+              <div
+                className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                  offlineResult.is_valid ? 'fs-alert-success' : 'fs-alert-danger'
+                }`}
+              >
+                <div className="space-y-0.5">
+                  <div className="font-bold">
+                    Independent Verifier Result: {offlineResult.result_state || offlineResult.status}
+                  </div>
+                  <div className="text-[11px] opacity-90">{offlineResult.reason}</div>
+                </div>
+                <StatusIndicator
+                  label={offlineResult.is_valid ? 'VERIFIED' : offlineResult.result_state || 'FAILED'}
+                  tone={offlineResult.is_valid ? 'green' : 'red'}
+                  size="sm"
+                />
+              </div>
+
+              {offlineResult.checks && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                  {Object.entries(offlineResult.checks).map(([key, passed]) => (
+                    <div
+                      key={key}
+                      className="p-2 rounded-lg border fs-divider text-[10px]"
+                      style={{ backgroundColor: 'var(--fs-surface-2)' }}
+                    >
+                      <div className="fs-text-subtle uppercase truncate">{key.replace(/_valid$/, '').replace(/_/g, ' ')}</div>
+                      <div
+                        className="font-bold mt-0.5"
+                        style={{ color: passed ? 'var(--fs-green)' : 'var(--fs-red)' }}
+                      >
+                        {passed ? 'PASS' : 'FAIL'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </DashboardPanel>
     </div>
   );

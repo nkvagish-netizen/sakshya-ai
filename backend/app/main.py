@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -16,11 +17,16 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import (
+    BACKUPS_DIR,
     CORS_ORIGINS,
+    CROPS_DIR,
     DB_PATH,
     KEYS_DIR,
+    MAX_JSON_BODY_BYTES,
     PRODUCT_NAME,
     PRODUCT_TAGLINE,
+    RATE_LIMIT_ENABLED,
+    SECURITY_HEADERS_ENABLED,
     TEAM_NAME,
     UPLOADS_DIR,
 )
@@ -32,6 +38,7 @@ from app.routes import (
     checkpoints,
     devices,
     forensics,
+    investigations,
     signaling,
     sources,
     stream,
@@ -39,6 +46,12 @@ from app.routes import (
     upload,
     verify,
     ws,
+)
+from app.security.hardening import (
+    RuntimeTelemetry,
+    SlidingWindowRateLimiter,
+    install_log_redaction,
+    redact_text,
 )
 from app.security.signing import ProducerSigner
 from app.services import security_integration
@@ -50,7 +63,29 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+install_log_redaction()
 logger = logging.getLogger("frameseal.main")
+
+
+def _apply_security_headers(response: JSONResponse, request_id: str) -> None:
+    if not SECURITY_HEADERS_ENABLED:
+        return
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(self), microphone=(), geolocation=()"
+    )
+    response.headers.setdefault("X-Request-ID", request_id)
+
+
+def _resolve_client_ip(request: Request) -> str:
+    direct_host = request.client.host if request.client else "unknown"
+    if direct_host in ("127.0.0.1", "::1", "localhost"):
+        forwarded = request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return direct_host
 
 
 class AppContext:
@@ -61,6 +96,10 @@ class AppContext:
         db_path: Path | str = DB_PATH,
         keys_dir: Optional[Path | str] = None,
         uploads_dir: Optional[Path | str] = None,
+        crops_dir: Optional[Path | str] = None,
+        backups_dir: Optional[Path | str] = None,
+        rate_limits: Optional[dict[str, tuple[int, int]]] = None,
+        rate_limit_enabled: Optional[bool] = None,
     ) -> None:
         resolved_db = Path(db_path)
         resolved_keys = (
@@ -73,9 +112,31 @@ class AppContext:
             if uploads_dir is not None
             else (UPLOADS_DIR if resolved_db == DB_PATH else resolved_db.parent / "uploads")
         )
+        resolved_crops = (
+            Path(crops_dir)
+            if crops_dir is not None
+            else (CROPS_DIR if resolved_db == DB_PATH else resolved_db.parent / "crops")
+        )
+        resolved_backups = (
+            Path(backups_dir)
+            if backups_dir is not None
+            else (BACKUPS_DIR if resolved_db == DB_PATH else resolved_db.parent / "backups")
+        )
+
+        self.telemetry = RuntimeTelemetry()
+        self.rate_limiter = SlidingWindowRateLimiter(
+            enabled=RATE_LIMIT_ENABLED if rate_limit_enabled is None else rate_limit_enabled,
+            limits=rate_limits,
+        )
+        self.crops_dir = resolved_crops
+        self.backups_dir = resolved_backups
 
         self.signer = ProducerSigner(keys_dir=resolved_keys)
-        self.db = IntegrityDatabase(db_path=resolved_db, signer=self.signer)
+        self.db = IntegrityDatabase(
+            db_path=resolved_db,
+            signer=self.signer,
+            telemetry=self.telemetry,
+        )
         self.ws = WebSocketManager()
         self.capture = VideoCaptureManager(
             db=self.db, ws_manager=self.ws, signer=self.signer
@@ -85,6 +146,7 @@ class AppContext:
             ws_manager=self.ws,
             signer=self.signer,
             uploads_dir=resolved_uploads,
+            telemetry=self.telemetry,
         )
         self._alert_lock = threading.Lock()
         self._alert_seq = 0
@@ -99,6 +161,8 @@ def create_app(
     db_path: Optional[Path | str] = None,
     keys_dir: Optional[Path | str] = None,
     uploads_dir: Optional[Path | str] = None,
+    rate_limits: Optional[dict[str, tuple[int, int]]] = None,
+    rate_limit_enabled: Optional[bool] = None,
 ) -> FastAPI:
     resolved_db_path = db_path if db_path is not None else DB_PATH
 
@@ -183,14 +247,132 @@ def create_app(
         db_path=resolved_db_path,
         keys_dir=keys_dir,
         uploads_dir=uploads_dir,
+        rate_limits=rate_limits,
+        rate_limit_enabled=rate_limit_enabled,
     )
+
+    @fastapi_app.middleware("http")
+    async def security_hardening_middleware(request: Request, call_next):
+        ctx: AppContext = request.app.state.ctx
+        request_id = uuid.uuid4().hex[:12]
+        path = request.url.path
+        ctx.telemetry.increment("api_requests")
+
+        # 1. Enforce request size guard on non-video-upload HTTP payloads
+        content_len_raw = request.headers.get("content-length")
+        if content_len_raw is not None:
+            try:
+                content_len = int(content_len_raw)
+                if content_len < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                resp = JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "INVALID_CONTENT_LENGTH",
+                            "message": "Invalid Content-Length header.",
+                            "details": {},
+                        }
+                    },
+                )
+                _apply_security_headers(resp, request_id)
+                ctx.telemetry.increment("api_errors_4xx")
+                return resp
+
+            if not path.startswith("/api/videos/upload") and content_len > MAX_JSON_BODY_BYTES:
+                ctx.telemetry.record_event(
+                    category="api",
+                    code="REQUEST_BODY_TOO_LARGE",
+                    message=f"Rejected oversized payload ({content_len} bytes) on {request.method} {path}.",
+                    severity="WARNING",
+                    counter="api_errors_4xx",
+                    details={"path": path, "content_length": content_len},
+                )
+                resp = JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "code": "REQUEST_BODY_TOO_LARGE",
+                            "message": f"Request payload exceeds {MAX_JSON_BODY_BYTES}-byte limit.",
+                            "details": {"max_bytes": MAX_JSON_BODY_BYTES},
+                        }
+                    },
+                )
+                _apply_security_headers(resp, request_id)
+                return resp
+
+        # 2. Enforce per-IP sliding-window rate limits on API endpoints
+        rl_meta: Optional[dict[str, int]] = None
+        if path.startswith("/api/") and path not in ("/api/health",):
+            client_ip = _resolve_client_ip(request)
+            bucket = ctx.rate_limiter.classify_request(request.method, path)
+            allowed, retry_after, rl_meta = ctx.rate_limiter.check(client_ip, bucket)
+            if not allowed:
+                ctx.telemetry.record_event(
+                    category="security",
+                    code="RATE_LIMIT_EXCEEDED",
+                    message=f"Rate limit exceeded on bucket '{bucket}' for {request.method} {path}.",
+                    severity="WARNING",
+                    counter="rate_limit_blocks",
+                    details={"bucket": bucket, "path": path, "retry_after_sec": retry_after},
+                )
+                ctx.telemetry.increment("api_errors_4xx")
+                resp = JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={
+                        "error": {
+                            "code": "RATE_LIMIT_EXCEEDED",
+                            "message": "Too many requests; please retry shortly.",
+                            "details": {"bucket": bucket, "retry_after_seconds": retry_after},
+                        }
+                    },
+                )
+                _apply_security_headers(resp, request_id)
+                return resp
+
+        response = await call_next(request)
+        if response.status_code >= 500:
+            ctx.telemetry.increment("api_errors_5xx")
+        elif response.status_code >= 400:
+            ctx.telemetry.increment("api_errors_4xx")
+            if response.status_code in (401, 403):
+                ctx.telemetry.increment("auth_failures")
+
+        if SECURITY_HEADERS_ENABLED:
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            response.headers.setdefault(
+                "Permissions-Policy", "camera=(self), microphone=(), geolocation=()"
+            )
+            response.headers.setdefault("X-Request-ID", request_id)
+        if rl_meta and rl_meta.get("limit"):
+            response.headers.setdefault("X-RateLimit-Limit", str(rl_meta["limit"]))
+            response.headers.setdefault("X-RateLimit-Remaining", str(rl_meta["remaining"]))
+        return response
 
     fastapi_app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ORIGINS,
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Origin",
+            "Range",
+            "X-Requested-With",
+            "X-Request-ID",
+        ],
+        expose_headers=[
+            "X-Request-ID",
+            "X-Sakshya-Report-Id",
+            "X-Sakshya-Report-Sha256",
+            "Retry-After",
+        ],
     )
 
     @fastapi_app.exception_handler(APIError)
@@ -200,7 +382,7 @@ def create_app(
             content={
                 "error": {
                     "code": exc.code,
-                    "message": exc.message,
+                    "message": redact_text(exc.message),
                     "details": exc.details,
                 }
             },
@@ -210,13 +392,19 @@ def create_app(
     async def validation_error_handler(
         _request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        safe_errors = []
+        for err in exc.errors():
+            cleaned = {k: v for k, v in err.items() if k != "input"}
+            if "msg" in cleaned and isinstance(cleaned["msg"], str):
+                cleaned["msg"] = redact_text(cleaned["msg"])
+            safe_errors.append(cleaned)
         return JSONResponse(
             status_code=400,
             content={
                 "error": {
                     "code": "VALIDATION_ERROR",
                     "message": "Invalid request parameters or JSON payload.",
-                    "details": {"errors": exc.errors()},
+                    "details": {"errors": safe_errors},
                 }
             },
         )
@@ -230,7 +418,7 @@ def create_app(
             content={
                 "error": {
                     "code": f"HTTP_{exc.status_code}",
-                    "message": str(exc.detail),
+                    "message": redact_text(str(exc.detail)),
                     "details": {},
                 }
             },
@@ -238,9 +426,17 @@ def create_app(
 
     @fastapi_app.exception_handler(Exception)
     async def unhandled_exception_handler(
-        _request: Request, exc: Exception
+        request: Request, exc: Exception
     ) -> JSONResponse:
-        logger.exception("Unhandled server exception: %s", exc)
+        ctx_obj = getattr(request.app.state, "ctx", None)
+        if ctx_obj is not None and getattr(ctx_obj, "telemetry", None) is not None:
+            ctx_obj.telemetry.record_event(
+                category="api",
+                code="INTERNAL_ERROR",
+                message=f"Unhandled server exception on {request.method} {request.url.path}: {type(exc).__name__}",
+                severity="ERROR",
+            )
+        logger.exception("Unhandled server exception: %s", redact_text(str(exc)))
         return JSONResponse(
             status_code=500,
             content={
@@ -276,6 +472,7 @@ def create_app(
     fastapi_app.include_router(tamper.router)
     fastapi_app.include_router(checkpoints.router)
     fastapi_app.include_router(upload.router)
+    fastapi_app.include_router(investigations.router)
     fastapi_app.include_router(forensics.router)
     fastapi_app.include_router(devices.router)
     fastapi_app.include_router(sources.router)

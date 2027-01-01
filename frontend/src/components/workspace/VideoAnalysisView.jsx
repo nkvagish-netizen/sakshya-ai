@@ -58,14 +58,37 @@ const MODES = [
 ];
 
 const DEFAULT_STAGES = [
-  { id: 'upload', label: 'Upload', status: 'pending' },
-  { id: 'decode', label: 'Decode', status: 'pending' },
-  { id: 'extract', label: 'Extract', status: 'pending' },
-  { id: 'hash', label: 'Hash', status: 'pending' },
-  { id: 'chain', label: 'Chain', status: 'pending' },
-  { id: 'verify', label: 'Verify', status: 'pending' },
-  { id: 'complete', label: 'Complete', status: 'pending' },
+  { id: 'file_validation', label: '1. File Validation', status: 'pending' },
+  { id: 'metadata_extraction', label: '2. Metadata Extraction', status: 'pending' },
+  { id: 'frame_extraction', label: '3. Frame Extraction', status: 'pending' },
+  { id: 'frame_fingerprinting', label: '4. Frame Fingerprinting', status: 'pending' },
+  { id: 'hash_chain_generation', label: '5. Hash-Chain Generation', status: 'pending' },
+  { id: 'checkpoint_creation', label: '6. Checkpoint Creation', status: 'pending' },
+  { id: 'integrity_verification', label: '7. Integrity Verification', status: 'pending' },
+  { id: 'analysis_completion', label: '8. Analysis Completion', status: 'pending' },
 ];
+
+function resolveFiveStateBadge({ isRunning, startingJob, analysisError, resultCard, activeInvestigation }) {
+  if (isRunning || startingJob) {
+    return { label: 'PROCESSING', tone: 'blue', pulse: true };
+  }
+  if (analysisError) {
+    return { label: 'PROCESSING ERROR', tone: 'red', pulse: true };
+  }
+  const src = resultCard || activeInvestigation;
+  if (!src) return { label: 'UNVERIFIABLE', tone: 'neutral', pulse: false };
+
+  const st = src.verification_status;
+  if (st === 'VERIFIED') return { label: 'VERIFIED', tone: 'green', pulse: false };
+  if (st === 'MODIFIED') return { label: 'MODIFIED', tone: 'red', pulse: true };
+  if (st === 'MISSING') return { label: 'MISSING', tone: 'amber', pulse: true };
+  if (st === 'PROCESSING ERROR') return { label: 'PROCESSING ERROR', tone: 'red', pulse: true };
+  if (st === 'UNVERIFIABLE') return { label: 'UNVERIFIABLE', tone: 'amber', pulse: false };
+
+  if (src.verdict === 'INTEGRITY_VERIFIED') return { label: 'VERIFIED', tone: 'green', pulse: false };
+  if (src.verdict === 'TAMPERING_DETECTED') return { label: 'MODIFIED', tone: 'red', pulse: true };
+  return { label: 'UNVERIFIABLE', tone: 'amber', pulse: false };
+}
 
 function formatBytes(bytes) {
   const b = Number(bytes || 0);
@@ -116,6 +139,11 @@ function deriveViolationBreakdown(resultCard) {
 export function VideoAnalysisView({
   uploadedVideos = [],
   trustedReferences = [],
+  investigations = [],
+  activeInvestigation = null,
+  activeInvestigationId = null,
+  onSelectInvestigation = null,
+  onVerifyInvestigation = null,
   uploadProgress = null,
   setUploadProgress,
   chainRecords = [],
@@ -150,10 +178,12 @@ export function VideoAnalysisView({
   const [uploadError, setUploadError] = useState(null);
   const [analysisError, setAnalysisError] = useState(null);
 
-  // Sampling config
+  // Sampling & destructive confirmation config
   const [showSampling, setShowSampling] = useState(false);
   const [extractFps, setExtractFps] = useState(2.0);
   const [maxFrames, setMaxFrames] = useState(40);
+  const [resetExistingConfirm, setResetExistingConfirm] = useState(false);
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [resultCard, setResultCard] = useState(null);
 
@@ -161,6 +191,18 @@ export function VideoAnalysisView({
   const uploadAbortRef = useRef(null);
   const uploadLockRef = useRef(false);
   const analyzeLockRef = useRef(false);
+
+  // Synchronize video & persisted result card cleanly with activeInvestigation across page refreshes
+  useEffect(() => {
+    if (!activeInvestigation) return;
+    if (activeInvestigation.upload_id) {
+      const matched = (uploadedVideos || []).find((v) => v.upload_id === activeInvestigation.upload_id);
+      if (matched) setSelectedVideo(matched);
+    }
+    if (activeInvestigation.latest_result && !resultCard && !isRunning) {
+      setResultCard(activeInvestigation.latest_result);
+    }
+  }, [activeInvestigation?.investigation_id, uploadedVideos]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeVideo = selectedVideo || uploadedVideos?.[0] || null;
 
@@ -320,10 +362,13 @@ export function VideoAnalysisView({
         setSelectedVideo(uploaded);
         setPendingClientMeta(null);
         await onRefreshUploads?.();
+        if (uploaded?.investigation_id) {
+          await onSelectInvestigation?.(uploaded.investigation_id);
+        }
         onNotify?.({
-          variant: 'info',
-          title: 'Video Uploaded to Session Store',
-          message: `${uploaded.filename} (${uploaded.width}×${uploaded.height}, ${uploaded.duration_sec}s) ready.`,
+          variant: uploaded?.is_duplicate ? 'warning' : 'info',
+          title: uploaded?.is_duplicate ? 'Video Uploaded (Matching Hash Exists)' : 'Video Uploaded & Registered',
+          message: `${uploaded.filename} (${uploaded.width}×${uploaded.height}, ${uploaded.duration_sec}s) · ${uploaded.investigation_id || ''}`,
         });
       } catch (err) {
         setLastFailedFile(file);
@@ -337,28 +382,50 @@ export function VideoAnalysisView({
         }
       }
     },
-    [isRunning, onNotify, onRefreshUploads, probeLocalVideoMeta]
+    [isRunning, onNotify, onRefreshUploads, onSelectInvestigation, probeLocalVideoMeta, readOnly]
   );
 
   const handleFileSelected = useCallback(
-    (file, { force = false } = {}) => {
+    async (file, { force = false } = {}) => {
       if (!file || uploadLockRef.current || isRunning) return;
       if (!force) {
-        const dup = (uploadedVideos || []).find(
+        const localDup = (uploadedVideos || []).find(
           (v) => v.filename === file.name && Number(v.file_size_bytes) === Number(file.size)
         );
-        if (dup) {
-          setSelectedVideo(dup);
+        if (localDup) {
+          setSelectedVideo(localDup);
           setResultCard(null);
           setUploadError(null);
-          setDuplicateNotice({ file, existing: dup });
+          setDuplicateNotice({ file, existing: localDup });
+          if (localDup.investigation_id) {
+            onSelectInvestigation?.(localDup.investigation_id);
+          }
           if (fileInputRef.current) fileInputRef.current.value = '';
           return;
+        }
+        try {
+          const chk = await api.checkDuplicateVideo({
+            filename: file.name,
+            fileSizeBytes: file.size,
+          });
+          if (chk?.is_duplicate && chk.existing_video) {
+            setSelectedVideo(chk.existing_video);
+            setResultCard(null);
+            setUploadError(null);
+            setDuplicateNotice({ file, existing: chk.existing_video, investigation: chk.investigation });
+            if (chk.investigation?.investigation_id) {
+              onSelectInvestigation?.(chk.investigation.investigation_id);
+            }
+            if (fileInputRef.current) fileInputRef.current.value = '';
+            return;
+          }
+        } catch {
+          // Proceed cleanly if preflight check fails
         }
       }
       performUpload(file);
     },
-    [isRunning, performUpload, uploadedVideos]
+    [isRunning, onSelectInvestigation, performUpload, uploadedVideos]
   );
 
   const handleDrop = (e) => {
@@ -373,7 +440,7 @@ export function VideoAnalysisView({
     uploadAbortRef.current?.abort();
   };
 
-  const handleAnalyze = async (overrideMode = null) => {
+  const handleAnalyze = async (overrideMode = null, { confirmedReset = false } = {}) => {
     if (readOnly) {
       onNotify?.({
         variant: 'warning',
@@ -383,8 +450,13 @@ export function VideoAnalysisView({
       return;
     }
     if (!activeVideo || isRunning || startingJob || uploading || analyzeLockRef.current) return;
-    analyzeLockRef.current = true;
     const chosenMode = overrideMode || mode;
+    if (chosenMode === 'create_baseline' && resetExistingConfirm && !confirmedReset) {
+      setConfirmOverwriteOpen(true);
+      return;
+    }
+    setConfirmOverwriteOpen(false);
+    analyzeLockRef.current = true;
     if (overrideMode) setMode(overrideMode);
     setStartingJob(true);
     setUploadError(null);
@@ -392,16 +464,24 @@ export function VideoAnalysisView({
     setResultCard(null);
     setShowTechDetails(false);
     try {
+      const targetInvId =
+        activeVideo.investigation_id ||
+        (activeInvestigation?.upload_id === activeVideo.upload_id ? activeInvestigation.investigation_id : null) ||
+        null;
       const job = await api.analyzeVideo(activeVideo.upload_id, {
         mode: chosenMode,
         reference_id: chosenMode === 'verify_reference' ? referenceId || null : null,
+        investigation_id: targetInvId,
         extract_fps: Number(extractFps),
         max_frames: Number(maxFrames),
         jpeg_quality: 85,
-        reset_existing: false,
+        reset_existing: Boolean(chosenMode === 'create_baseline' && resetExistingConfirm && confirmedReset),
       });
       setUploadProgress?.(job);
       setActiveJobId(job.job_id);
+      if (job.investigation_id) {
+        onSelectInvestigation?.(job.investigation_id, { hydrate: false });
+      }
     } catch (err) {
       analyzeLockRef.current = false;
       setAnalysisError(err.message || 'Failed to start video analysis.');
@@ -423,28 +503,24 @@ export function VideoAnalysisView({
   };
 
   const stages =
-    currentProgress?.stages ||
+    currentProgress?.pipeline_stages ||
+    activeInvestigation?.pipeline_stages ||
     (activeVideo
       ? DEFAULT_STAGES.map((s) =>
-          s.id === 'upload' || s.id === 'decode' ? { ...s, status: 'done' } : s
+          s.id === 'file_validation' || s.id === 'metadata_extraction'
+            ? { ...s, status: 'done' }
+            : s
         )
       : DEFAULT_STAGES);
 
-  // Derive honest display verdict state
-  let panelStatus = { label: 'READY', tone: 'neutral', pulse: false };
-  if (isRunning || startingJob) {
-    panelStatus = { label: 'PROCESSING', tone: 'blue', pulse: true };
-  } else if (analysisError) {
-    panelStatus = { label: 'FAILED', tone: 'red', pulse: false };
-  } else if (resultCard) {
-    if (resultCard.verdict === 'INTEGRITY_VERIFIED') {
-      panelStatus = { label: 'INTEGRITY VERIFIED', tone: 'green', pulse: false };
-    } else if (resultCard.verdict === 'TAMPERING_DETECTED') {
-      panelStatus = { label: 'INTEGRITY COMPROMISED', tone: 'red', pulse: true };
-    } else {
-      panelStatus = { label: 'AUTHENTICITY UNVERIFIED', tone: 'amber', pulse: false };
-    }
-  }
+  // Derive honest 5-state display verdict state (VERIFIED | MODIFIED | MISSING | UNVERIFIABLE | PROCESSING ERROR)
+  const panelStatus = resolveFiveStateBadge({
+    isRunning,
+    startingJob,
+    analysisError,
+    resultCard,
+    activeInvestigation,
+  });
 
   const breakdown = useMemo(() => deriveViolationBreakdown(resultCard), [resultCard]);
   const firstCandidateFrameId =
@@ -566,9 +642,13 @@ export function VideoAnalysisView({
                     type="button"
                     onClick={() =>
                       onOpenReplay({
+                        investigationId: resultCard.investigation_id || activeInvestigationId || null,
                         uploadId: resultCard.upload_id || activeVideo?.upload_id || null,
                         sessionId:
-                          resultCard.verification_report?.session_id || activeVideo?.session_id || null,
+                          resultCard.session_id ||
+                          resultCard.verification_report?.session_id ||
+                          activeVideo?.session_id ||
+                          null,
                         frameId: resultCard.first_affected_frame || null,
                       })
                     }
@@ -600,11 +680,19 @@ export function VideoAnalysisView({
                   <>
                     <button
                       type="button"
-                      onClick={() => onNavigate('incidents')}
+                      onClick={() => onNavigate('chain')}
                       className="px-3 py-2 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-xs font-mono font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
-                      <ShieldAlert className="w-3.5 h-3.5" style={{ color: 'var(--fs-amber)' }} />
-                      <span>Incidents</span>
+                      <Hash className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
+                      <span>Hash Chain</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('checkpoints')}
+                      className="px-3 py-2 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-xs font-mono font-semibold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Key className="w-3.5 h-3.5" style={{ color: 'var(--fs-blue)' }} />
+                      <span>Checkpoints</span>
                     </button>
                     <button
                       type="button"
@@ -612,7 +700,7 @@ export function VideoAnalysisView({
                       className="px-3 py-2 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-xs font-mono font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       <FileText className="w-3.5 h-3.5" style={{ color: 'var(--fs-green)' }} />
-                      <span>Reports</span>
+                      <span>Export Report</span>
                     </button>
                   </>
                 )}
@@ -631,8 +719,13 @@ export function VideoAnalysisView({
                 }`}
               >
                 <div className="font-display font-bold text-lg sm:text-xl tracking-tight">
-                  {panelStatus.label}
+                  {panelStatus.label} · {resultCard.headline || ''}
                 </div>
+                {resultCard.reason && (
+                  <div className="text-xs font-mono font-semibold">
+                    Reason: {resultCard.reason}
+                  </div>
+                )}
                 <p className="text-xs sm:text-sm font-mono opacity-95 leading-relaxed">
                   {resultCard.summary}
                 </p>
@@ -816,6 +909,9 @@ export function VideoAnalysisView({
                     setUploadError(null);
                     setAnalysisError(null);
                     setDuplicateNotice(null);
+                    if (found?.investigation_id) {
+                      onSelectInvestigation?.(found.investigation_id);
+                    }
                   }}
                   aria-label="Select previously uploaded video"
                   className="fs-input max-w-[215px]"
@@ -1143,41 +1239,82 @@ export function VideoAnalysisView({
                 </button>
 
                 {showSampling && (
-                  <div className="mt-3 p-3.5 rounded-xl fs-surface-2 grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono text-xs">
-                    <div>
-                      <label htmlFor="fs-extract-fps" className="fs-text-muted block mb-1">
-                        Sampling Rate (FPS)
-                      </label>
-                      <input
-                        id="fs-extract-fps"
-                        type="number"
-                        min="0.5"
-                        max="15"
-                        step="0.5"
-                        disabled={isRunning}
-                        value={extractFps}
-                        onChange={(e) => setExtractFps(e.target.value)}
-                        className="w-full fs-input"
-                      />
+                  <div className="mt-3 p-3.5 rounded-xl fs-surface-2 space-y-3 font-mono text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="fs-extract-fps" className="fs-text-muted block mb-1">
+                          Sampling Rate (FPS)
+                        </label>
+                        <input
+                          id="fs-extract-fps"
+                          type="number"
+                          min="0.5"
+                          max="15"
+                          step="0.5"
+                          disabled={isRunning}
+                          value={extractFps}
+                          onChange={(e) => setExtractFps(e.target.value)}
+                          className="w-full fs-input"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="fs-max-frames" className="fs-text-muted block mb-1">
+                          Max Frames (≥15 for CP)
+                        </label>
+                        <input
+                          id="fs-max-frames"
+                          type="number"
+                          min="1"
+                          max="250"
+                          disabled={isRunning}
+                          value={maxFrames}
+                          onChange={(e) => setMaxFrames(e.target.value)}
+                          className="w-full fs-input"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label htmlFor="fs-max-frames" className="fs-text-muted block mb-1">
-                        Max Frames (≥15 for CP)
+                    {mode === 'create_baseline' && (
+                      <label className="flex items-start gap-2 pt-1 text-[11px] fs-text-muted cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={resetExistingConfirm}
+                          onChange={(e) => setResetExistingConfirm(e.target.checked)}
+                          className="mt-0.5 accent-[var(--fs-red)]"
+                        />
+                        <span>
+                          Clear previous vault records before sealing baseline (requires confirmation)
+                        </span>
                       </label>
-                      <input
-                        id="fs-max-frames"
-                        type="number"
-                        min="1"
-                        max="250"
-                        disabled={isRunning}
-                        value={maxFrames}
-                        onChange={(e) => setMaxFrames(e.target.value)}
-                        className="w-full fs-input"
-                      />
-                    </div>
+                    )}
                   </div>
                 )}
               </div>
+
+              {/* Explicit Confirmation Modal Before Destructive Vault Reset */}
+              {confirmOverwriteOpen && (
+                <div className="p-4 fs-alert-danger space-y-2.5 font-mono text-xs">
+                  <div className="font-bold">Confirm Destructive Vault Reset</div>
+                  <p className="text-[11px] opacity-90">
+                    Clearing existing vault records removes earlier session frames, chains, and checkpoints before creating the new baseline. Continue?
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAnalyze('create_baseline', { confirmedReset: true })}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold text-[11px]"
+                    >
+                      Confirm &amp; Seal Baseline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmOverwriteOpen(false)}
+                      className="px-3 py-1.5 rounded-lg fs-surface-2 font-semibold text-[11px]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Execution CTA + Cancel */}
               <div className="pt-1 flex gap-2.5">

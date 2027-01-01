@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -20,6 +21,36 @@ import cv2
 import numpy as np
 
 from app.config import CHAIN_PROTOCOL, DEFAULT_ENCODING, GENESIS_HASH
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_DHASH_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def is_valid_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_HEX_RE.fullmatch(val))
+
+
+def is_valid_dhash_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_DHASH_HEX_RE.fullmatch(val))
+
+
+def describe_frame_fingerprint_spec() -> dict[str, Any]:
+    """Document exact canonical frame fingerprint inputs and hashing rules."""
+    return {
+        "frame_hash": {
+            "algorithm": "SHA-256",
+            "input": "Exact persisted encoded JPEG byte sequence (raw bytes, never re-encoded)",
+            "output_format": "64-character lowercase hexadecimal string",
+        },
+        "dhash": {
+            "algorithm": "64-bit Perceptual Difference Hash",
+            "input": "Decoded 8-bit grayscale matrix resized to 9x8 (cv2.INTER_AREA); col[x+1] > col[x]",
+            "output_format": "16-character lowercase hexadecimal string",
+        },
+        "chain_protocol": CHAIN_PROTOCOL,
+        "chain_serialization": "FS1-LINK|{prev_chain_hash}|{frame_hash}|{dhash}|{seq}|{timestamp}",
+        "genesis_rule": f"seq=1 must link to GENESIS_HASH ({GENESIS_HASH})",
+    }
 
 
 def utc_now_iso() -> str:
@@ -84,16 +115,16 @@ def serialize_fs1_link(
     timestamp: str,
 ) -> bytes:
     """Deterministic UTF-8 byte serialization for FrameSeal FS1-LINK chain hash."""
-    if not isinstance(prev_chain_hash, str) or len(prev_chain_hash) != 64:
-        raise ValueError("prev_chain_hash must be a 64-character hex string.")
-    if not isinstance(frame_hash, str) or len(frame_hash) != 64:
-        raise ValueError("frame_hash must be a 64-character hex string.")
-    if not isinstance(dhash, str) or len(dhash) != 16:
-        raise ValueError("dhash must be a 16-character hex string.")
+    if not is_valid_sha256_hex(prev_chain_hash):
+        raise ValueError("prev_chain_hash must be a 64-character lowercase hex string.")
+    if not is_valid_sha256_hex(frame_hash):
+        raise ValueError("frame_hash must be a 64-character lowercase hex string.")
+    if not is_valid_dhash_hex(dhash):
+        raise ValueError("dhash must be a 16-character lowercase hex string.")
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         raise ValueError("seq must be a positive integer.")
-    if not isinstance(timestamp, str) or not timestamp:
-        raise ValueError("timestamp must be a non-empty string.")
+    if not isinstance(timestamp, str) or not timestamp or "|" in timestamp or "\n" in timestamp or "\r" in timestamp:
+        raise ValueError("timestamp must be a non-empty delimiter-safe string without '|' or newlines.")
 
     return f"FS1-LINK|{prev_chain_hash}|{frame_hash}|{dhash}|{seq}|{timestamp}".encode(
         "utf-8"
@@ -122,12 +153,12 @@ def canonical_json(
     """Serialize legacy canonical JSON chain payload (backward compatibility)."""
     if not isinstance(frame_id, int) or isinstance(frame_id, bool) or frame_id < 1:
         raise ValueError("frame_id must be a positive integer.")
-    if not isinstance(timestamp, str) or not timestamp:
+    if not isinstance(timestamp, str) or not timestamp or "\n" in timestamp or "\r" in timestamp:
         raise ValueError("timestamp must be a non-empty string.")
-    if not isinstance(frame_hash, str) or len(frame_hash) != 64:
-        raise ValueError("frame_hash must be a 64-character hex string.")
-    if not isinstance(previous_hash, str) or len(previous_hash) != 64:
-        raise ValueError("previous_hash must be a 64-character hex string.")
+    if not is_valid_sha256_hex(frame_hash):
+        raise ValueError("frame_hash must be a 64-character lowercase hex string.")
+    if not is_valid_sha256_hex(previous_hash):
+        raise ValueError("previous_hash must be a 64-character lowercase hex string.")
 
     payload = {
         "frame_id": frame_id,
@@ -224,7 +255,10 @@ __all__ = [
     "compute_dhash",
     "compute_frame_hash",
     "compute_fs1_chain_hash",
+    "describe_frame_fingerprint_spec",
     "dhash_hamming_distance",
+    "is_valid_dhash_hex",
+    "is_valid_sha256_hex",
     "serialize_fs1_link",
     "utc_now_iso",
 ]

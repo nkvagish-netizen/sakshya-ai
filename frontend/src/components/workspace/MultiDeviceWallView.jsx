@@ -13,12 +13,16 @@ import {
   ChevronUp,
   Circle,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  FileCheck2,
   FileSearch,
+  Film,
   FlipHorizontal,
   Focus,
   Globe,
+  History,
   LayoutGrid,
   Link2,
   Lock,
@@ -40,6 +44,7 @@ import {
   VideoOff,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import DevicePairingModal from '../devices/DevicePairingModal';
 import {
@@ -55,13 +60,16 @@ import {
   cleanupDevices,
   createObserverSession,
   disconnectDevice,
+  exportEvidencePackage,
   getDeviceNetworkInfo,
+  getLiveSessions,
   getSourceChain,
   listDevices,
   revokeObserver,
   sendDeviceCommand,
   shutdownDemoSession,
   startDemoSession,
+  verifyEvidencePackage,
 } from '../../services/api';
 import { WS_EVENTS, socketService } from '../../services/socket';
 import { WebRTCConnection } from '../../services/webrtc';
@@ -310,12 +318,15 @@ function MobileFeedCard({
   onOpenPairing,
   isFocused = false,
   onToggleFocus,
+  isSelected = false,
+  onSelectDevice,
   readOnly = false,
   cardSpanClass = '',
 }) {
   const reducedMotion = useReducedMotion();
   const [remoteStream, setRemoteStream] = useState(null);
   const [webrtcState, setWebrtcState] = useState('idle');
+  const [rtcStats, setRtcStats] = useState(null);
   const [videoFlowing, setVideoFlowing] = useState(false);
   const [localPreviewPaused, setLocalPreviewPaused] = useState(false);
   const [busyCmd, setBusyCmd] = useState(false);
@@ -380,7 +391,11 @@ function MobileFeedCard({
         setWebrtcState(state);
         if (state === 'peer_left' || state === 'session_closed' || state === 'paused') {
           setRemoteStream(null);
+          setRtcStats(null);
         }
+      },
+      onStats: (stats) => {
+        setRtcStats(stats);
       },
       onError: (err) => {
         console.debug(`[WebRTC ${device.device_id}]`, err.message);
@@ -445,11 +460,14 @@ function MobileFeedCard({
       initial={reducedMotion ? false : 'hidden'}
       animate="visible"
       transition={FS_TRANSITIONS.fast}
-      className={`flex flex-col overflow-hidden rounded-2xl border min-w-0 ${cardSpanClass}`}
+      className={`flex flex-col overflow-hidden rounded-2xl border min-w-0 cursor-pointer ${cardSpanClass}`}
+      onClick={() => onSelectDevice?.(device, rtcStats)}
       style={{
         backgroundColor: 'var(--fs-surface)',
         borderColor:
-          integrityMeta.tone === 'red'
+          isSelected
+            ? 'var(--fs-cyan)'
+            : integrityMeta.tone === 'red'
             ? 'var(--fs-error-border)'
             : stateMeta.streamingState === 'STREAMING'
             ? 'var(--fs-glass-border)'
@@ -457,7 +475,7 @@ function MobileFeedCard({
         boxShadow:
           integrityMeta.tone === 'red'
             ? 'var(--fs-glow-red)'
-            : stateMeta.streamingState === 'STREAMING'
+            : isSelected || stateMeta.streamingState === 'STREAMING'
             ? 'var(--fs-glow-cyan)'
             : 'var(--fs-shadow-card)',
       }}
@@ -790,9 +808,15 @@ function MobileFeedCard({
             className="p-2 rounded-xl border truncate"
             style={{ backgroundColor: 'var(--fs-surface-2)', borderColor: 'var(--fs-border)' }}
           >
-            <span className="fs-text-subtle block text-[9px] uppercase">Sealed / Rate</span>
+            <span className="fs-text-subtle block text-[9px] uppercase">Connection Quality / Rate</span>
             <span className="font-semibold">
               {frameCount}f · {liveFps > 0 ? `${Number(liveFps).toFixed(1)} FPS` : '-- FPS'}
+              {rtcStats?.quality ? ` · ${rtcStats.quality}` : ''}
+              {rtcStats?.rttMs != null
+                ? ` (${rtcStats.rttMs}ms)`
+                : device.metadata?.latency_ms != null
+                ? ` (${device.metadata.latency_ms}ms RTT)`
+                : ''}
             </span>
           </div>
           <div
@@ -968,6 +992,7 @@ export function MultiDeviceWallView({
   onRefreshObservers,
   readOnly = false,
   onOpenFrameDetail,
+  onOpenReplay,
   onVerifyDevice,
   onVerifySource,
   onVerifyChain,
@@ -1005,6 +1030,11 @@ export function MultiDeviceWallView({
   const [hostFullscreen, setHostFullscreen] = useState(false);
   const [copiedViewerUrl, setCopiedViewerUrl] = useState(false);
   const [selectedSourceId, setSelectedSourceId] = useState('');
+  const [selectedDeviceId, setSelectedDeviceId] = useState(null);
+  const [selectedDeviceRtcStats, setSelectedDeviceRtcStats] = useState(null);
+  const [liveSessions, setLiveSessions] = useState([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionActionResult, setSessionActionResult] = useState(null);
   const [deviceFeed, setDeviceFeed] = useState(() => seedDeviceFeedFromLogs(activityLogs));
   const [sourceChainView, setSourceChainView] = useState({
     loading: false,
@@ -1323,8 +1353,92 @@ export function MultiDeviceWallView({
     loadSelectedSourceChain(sourceId);
   };
 
+  const refreshLiveSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const res = await getLiveSessions(30);
+      setLiveSessions(res?.sessions || []);
+    } catch {
+      // Non-fatal
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshLiveSessions();
+  }, [refreshLiveSessions, devices.length, checkpoints.length, sessionShutdownCount]);
+
+  const handleSelectDevice = useCallback((device, stats = null) => {
+    if (!device) return;
+    setSelectedDeviceId(device.device_id);
+    if (stats) setSelectedDeviceRtcStats(stats);
+    if (device.source_id) {
+      setSelectedSourceId(device.source_id);
+    }
+  }, []);
+
+  const handleExportSessionBundle = async (sess) => {
+    try {
+      const pkg = await exportEvidencePackage({
+        sessionId: sess?.session_id || null,
+        sourceId: sess?.sourceId || null,
+        includeFrames: true,
+      });
+      const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `sakshya_live_evidence_${sess?.session_id || sess?.sourceId || 'session'}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify?.({
+        variant: 'success',
+        title: 'Live Session Evidence Exported',
+        message: `Exported ${pkg.record_count} frame record(s) with public keys only (no private keys included).`,
+      });
+    } catch (err) {
+      onNotify?.({
+        variant: 'danger',
+        title: 'Export Failed',
+        message: err.message || 'Unable to export session evidence bundle.',
+      });
+    }
+  };
+
+  const handleVerifySessionBundle = async (sess) => {
+    try {
+      const pkg = await exportEvidencePackage({
+        sessionId: sess?.session_id || null,
+        sourceId: sess?.sourceId || null,
+        includeFrames: true,
+      });
+      const res = await verifyEvidencePackage(pkg);
+      setSessionActionResult({
+        target: sess?.session_id || sess?.sourceId || 'session',
+        ...res,
+      });
+      onNotify?.({
+        variant: res.is_valid ? 'success' : 'danger',
+        title: res.is_valid ? 'Exported Bundle Verified' : 'Bundle Verification Failed',
+        message: res.reason || `Checked ${res.valid_records}/${res.total_records} frame record(s).`,
+      });
+    } catch (err) {
+      onNotify?.({
+        variant: 'danger',
+        title: 'Bundle Verification Error',
+        message: err.message || 'Unable to verify exported session evidence bundle.',
+      });
+    }
+  };
+
   const mobileDevices = useMemo(
-    () => devices.filter((d) => d.device_type === 'mobile_camera'),
+    () =>
+      devices.filter((d) =>
+        ['mobile_camera', 'browser_camera', 'laptop_camera'].includes(d.device_type)
+      ),
     [devices]
   );
 
@@ -2199,6 +2313,8 @@ export function MultiDeviceWallView({
               onOpenPairing={readOnly ? undefined : () => openPairingFor(dev.device_name || nextDefaultPhoneName)}
               isFocused={isCardFocused}
               onToggleFocus={toggleFocusCard}
+              isSelected={selectedDeviceId === dev.device_id}
+              onSelectDevice={handleSelectDevice}
               readOnly={readOnly}
               cardSpanClass={isCardFocused ? 'xl:col-span-2' : ''}
             />
@@ -2448,6 +2564,353 @@ export function MultiDeviceWallView({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Selected Device Detailed Session View (Opened when selecting any device card) */}
+      {(() => {
+        const selectedDev = devices.find((d) => d.device_id === selectedDeviceId) || null;
+        if (!selectedDev) return null;
+        const devSource =
+          sources.find(
+            (s) =>
+              (selectedDev.source_id && s.source_id === selectedDev.source_id) ||
+              s.device_id === selectedDev.device_id
+          ) || null;
+        const devLatestFrame =
+          reversedFrames.find(
+            (f) =>
+              (selectedDev.source_id && f.source_id === selectedDev.source_id) ||
+              f.device_id === selectedDev.device_id
+          ) || null;
+        const devCheckpoints = checkpoints.filter(
+          (cp) =>
+            (selectedDev.session_id && cp.session_id === selectedDev.session_id) ||
+            (devLatestFrame && Number(cp.end_frame_id) >= Number(devLatestFrame.frame_id))
+        );
+        const integMeta = resolveSourceIntegrity(devSource);
+
+        return (
+          <div data-wall-enter>
+            <DashboardPanel
+              title={`Selected Device Session View: ${selectedDev.device_name}`}
+              subtitle={`Authenticated via server-issued ${selectedDev.device_id} & scoped session_id (Display name is non-authoritative label)`}
+              icon={Smartphone}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusIndicator
+                    label={selectedDev.origin_assurance || 'LIVE_CAPTURE_SESSION_BOUND'}
+                    tone="cyan"
+                    size="xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDeviceId(null)}
+                    className="p-1.5 rounded-lg fs-surface-2 fs-text-muted hover:text-[var(--fs-text)]"
+                    aria-label="Close device session details"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              }
+            >
+              <div className="space-y-4 font-mono text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">Device ID (Auth)</span>
+                    <span className="font-bold truncate block">{selectedDev.device_id}</span>
+                  </div>
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">Capture Session ID</span>
+                    <span className="font-bold truncate block">{selectedDev.session_id || 'unpaired'}</span>
+                  </div>
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">Connection Quality</span>
+                    <span className="font-bold">
+                      {selectedDeviceRtcStats?.quality || (selectedDev.status === 'streaming' ? 'ACTIVE' : String(selectedDev.status || 'IDLE').toUpperCase())}
+                      {selectedDeviceRtcStats?.rttMs != null
+                        ? ` · ${selectedDeviceRtcStats.rttMs}ms`
+                        : selectedDev.metadata?.latency_ms != null
+                        ? ` · ${selectedDev.metadata.latency_ms}ms`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">FPS / Processed</span>
+                    <span className="font-bold">
+                      {Number(devSource?.fps ?? selectedDev.fps ?? 0).toFixed(1)} FPS · {devSource?.total_frames ?? selectedDev.frame_count ?? 0}f
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">Checkpoint Coverage</span>
+                    <span className="font-bold">
+                      {devCheckpoints.length} Ed25519 anchor(s)
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl fs-surface-2">
+                    <span className="text-[9px] fs-text-subtle block uppercase">Source Integrity</span>
+                    <StatusIndicator label={integMeta.label} tone={integMeta.tone} size="xs" />
+                  </div>
+                </div>
+
+                {selectedDev.last_error && (
+                  <div className="fs-alert-danger p-3 text-xs">
+                    <strong>Stream Error / Interruption:</strong> {selectedDev.last_error}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                  <div className="p-3 rounded-xl fs-surface-2 truncate">
+                    <span className="text-[9px] fs-text-subtle block uppercase mb-1">Latest Frame SHA-256 Fingerprint</span>
+                    <span style={{ color: 'var(--fs-cyan)' }}>
+                      {devSource?.latest_frame_hash || devLatestFrame?.frame_hash || 'Awaiting captured frame...'}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-xl fs-surface-2 truncate">
+                    <span className="text-[9px] fs-text-subtle block uppercase mb-1">Isolated FS1-LINK Chain Head</span>
+                    <span style={{ color: 'var(--fs-green)' }}>
+                      {devSource?.chain_head || devLatestFrame?.source_chain_hash || devLatestFrame?.chain_hash || '--'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl fs-alert-info text-[11px] font-sans leading-relaxed">
+                  <strong>Origin Assurance Distinction:</strong> Live WebRTC/HTTP frames from{' '}
+                  <code>{selectedDev.device_id}</code> carry <strong>SESSION-BOUND LIVE CAPTURE</strong> provenance (authenticated upon backend ingestion via pairing reconnect token and Ed25519 server signing). They are intentionally distinguished from independent hardware sensor-enclave / camera-origin attestation.
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!readOnly && selectedDev.source_id && onVerifySource && (
+                    <button
+                      type="button"
+                      onClick={() => handleVerifySource(selectedDev.source_id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-white dark:text-[#0B0D12]"
+                      style={{ backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))' }}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Verify Device Chain</span>
+                    </button>
+                  )}
+                  {devLatestFrame && onOpenFrameDetail && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFrameDetail(devLatestFrame)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] font-semibold"
+                    >
+                      <Eye className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
+                      <span>Inspect Latest Frame #{devLatestFrame.frame_id}</span>
+                    </button>
+                  )}
+                  {selectedDev.source_id && onOpenReplay && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenReplay({
+                          sourceId: selectedDev.source_id,
+                          sessionId: selectedDev.session_id,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] font-semibold"
+                    >
+                      <Film className="w-3.5 h-3.5" style={{ color: 'var(--fs-blue)' }} />
+                      <span>Replay Recorded Media</span>
+                    </button>
+                  )}
+                  {selectedDev.session_id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleExportSessionBundle({
+                          session_id: selectedDev.session_id,
+                          sourceId: selectedDev.source_id,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] font-semibold"
+                    >
+                      <Download className="w-3.5 h-3.5" style={{ color: 'var(--fs-green)' }} />
+                      <span>Export Evidence Bundle</span>
+                    </button>
+                  )}
+                  {!readOnly && selectedDev.session_id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleVerifySessionBundle({
+                          session_id: selectedDev.session_id,
+                          sourceId: selectedDev.source_id,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] font-semibold"
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5" style={{ color: 'var(--fs-cyan)' }} />
+                      <span>Verify Exported Bundle</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </DashboardPanel>
+          </div>
+        );
+      })()}
+
+      {/* Persisted Live Capture Session History & Independent Export/Verification */}
+      <div data-wall-enter>
+        <DashboardPanel
+          title="Persisted Live Capture Sessions & Recorded Evidence History"
+          subtitle="Review active and ended multi-device capture sessions, inspect frames, replay recorded sequences, and verify exported bundles"
+          icon={History}
+          actions={
+            <button
+              type="button"
+              onClick={refreshLiveSessions}
+              disabled={sessionsLoading || isBackendOffline}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl fs-surface-2 text-xs font-mono font-semibold disabled:opacity-45"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${sessionsLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh Sessions</span>
+            </button>
+          }
+        >
+          {liveSessions.length === 0 ? (
+            <EmptyState
+              compact
+              icon={History}
+              title="No Live Capture Sessions Recorded Yet"
+              description="Click 'New Session' or pair a phone/browser camera to begin a persisted multi-device capture session."
+            />
+          ) : (
+            <div className="space-y-3">
+              <div className="overflow-x-auto rounded-xl border fs-divider">
+                <table className="w-full text-left border-collapse text-xs font-mono">
+                  <thead>
+                    <tr
+                      className="border-b fs-divider fs-text-subtle text-[10px] uppercase"
+                      style={{ backgroundColor: 'var(--fs-surface-2)' }}
+                    >
+                      <th className="py-2.5 px-3">Session ID &amp; Label</th>
+                      <th className="py-2.5 px-3">State</th>
+                      <th className="py-2.5 px-3">Devices / Frames</th>
+                      <th className="py-2.5 px-3">Checkpoints</th>
+                      <th className="py-2.5 px-3">Integrity</th>
+                      <th className="py-2.5 px-3 text-right">Forensic Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y fs-divider text-[11px]">
+                    {liveSessions.map((sess) => {
+                      const firstSourceId = sess.source_ids?.[0] || null;
+                      const firstDevSession = sess.device_sessions?.[0] || null;
+                      return (
+                        <tr key={sess.session_id} className="hover:bg-[var(--fs-surface-2)] transition-colors">
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold" style={{ color: 'var(--fs-cyan)' }}>{sess.session_id}</div>
+                            <div className="font-sans fs-text-muted text-[11px]">{sess.label}</div>
+                            <div className="text-[10px] fs-text-subtle">
+                              {formatUtcShort(sess.created_at)}{sess.ended_at ? ` → Ended ${formatUtcShort(sess.ended_at)}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <StatusIndicator
+                              label={sess.status === 'active' ? 'ACTIVE' : 'ENDED'}
+                              tone={sess.status === 'active' ? 'green' : 'neutral'}
+                              size="xs"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {sess.device_count} dev(s) · {sess.total_frames}f
+                          </td>
+                          <td className="py-2.5 px-3">{sess.checkpoint_count} CP</td>
+                          <td className="py-2.5 px-3">
+                            <StatusIndicator
+                              label={sess.verification_status}
+                              tone={
+                                sess.verification_status === 'INTACT'
+                                  ? 'green'
+                                  : sess.verification_status === 'COMPROMISED'
+                                  ? 'red'
+                                  : 'neutral'
+                              }
+                              size="xs"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                              {onNavigate && (
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigate('explorer')}
+                                  className="px-2 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[10px]"
+                                >
+                                  Inspect Frames
+                                </button>
+                              )}
+                              {onOpenReplay && (firstSourceId || firstDevSession) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenReplay({
+                                      sourceId: firstSourceId,
+                                      sessionId: firstDevSession,
+                                    })
+                                  }
+                                  className="px-2 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[10px]"
+                                  style={{ color: 'var(--fs-blue)' }}
+                                >
+                                  Replay
+                                </button>
+                              )}
+                              {sess.total_frames > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleExportSessionBundle(sess)}
+                                  className="px-2 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[10px]"
+                                  style={{ color: 'var(--fs-green)' }}
+                                >
+                                  Export
+                                </button>
+                              )}
+                              {!readOnly && sess.total_frames > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifySessionBundle(sess)}
+                                  className="px-2 py-1 rounded-lg fs-surface-2 hover:border-[var(--fs-card-hover-border)] text-[10px]"
+                                  style={{ color: 'var(--fs-cyan)' }}
+                                >
+                                  Verify Bundle
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {sessionActionResult && (
+                <div
+                  className={`p-3.5 rounded-xl border text-xs font-mono space-y-2 ${
+                    sessionActionResult.is_valid ? 'fs-alert-success' : 'fs-alert-danger'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                    <span>
+                      Session Bundle Verification ({sessionActionResult.target}):{' '}
+                      {sessionActionResult.result_state || sessionActionResult.status}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSessionActionResult(null)}
+                      className="text-[10px] underline"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="text-[11px] opacity-90">{sessionActionResult.reason}</div>
+                </div>
+              )}
+            </div>
+          )}
+        </DashboardPanel>
       </div>
 
       {/* Phase 5 Operational System Health & Authorization Panel */}

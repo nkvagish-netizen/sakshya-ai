@@ -143,12 +143,18 @@ export function WorkspaceShell({
   wsHealth = null,
   errorMessage,
   clearError,
+  investigations = [],
+  activeInvestigation = null,
+  activeInvestigationId = null,
+  onSelectInvestigation = null,
   children,
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const alertsRef = useRef(null);
+  const alertsBtnRef = useRef(null);
+  const mobileToggleBtnRef = useRef(null);
   const reducedMotion = useReducedMotion();
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
@@ -157,7 +163,10 @@ export function WorkspaceShell({
   useEffect(() => {
     if (!mobileOpen) return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape') setMobileOpen(false);
+      if (e.key === 'Escape') {
+        setMobileOpen(false);
+        mobileToggleBtnRef.current?.focus();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -172,7 +181,10 @@ export function WorkspaceShell({
       }
     };
     const onKey = (e) => {
-      if (e.key === 'Escape') setAlertsOpen(false);
+      if (e.key === 'Escape') {
+        setAlertsOpen(false);
+        alertsBtnRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
@@ -294,6 +306,9 @@ export function WorkspaceShell({
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen flex fs-page">
+        <a href="#workspace-main-content" className="fs-skip-link">
+          Skip to main workspace
+        </a>
         {/* DESKTOP COLLAPSIBLE SIDEBAR */}
         <motion.aside
           initial={false}
@@ -357,7 +372,7 @@ export function WorkspaceShell({
           </div>
 
           {/* Grouped Navigation Items */}
-          <nav className="flex-1 p-2.5 space-y-4 overflow-y-auto overflow-x-hidden">
+          <nav aria-label="Primary workspace sections" className="flex-1 p-2.5 space-y-4 overflow-y-auto overflow-x-hidden">
             {NAV_GROUPS.map((groupName) => (
               <div key={groupName} className="space-y-1">
                 {!collapsed ? (
@@ -447,7 +462,7 @@ export function WorkspaceShell({
                   </button>
                 </div>
 
-                <div className="mt-4 space-y-4 flex-1 overflow-y-auto pr-1">
+                <nav aria-label="Mobile workspace sections" className="mt-4 space-y-4 flex-1 overflow-y-auto pr-1">
                   {NAV_GROUPS.map((groupName) => (
                     <div key={groupName} className="space-y-1">
                       <div className="px-3 pb-1 text-[10px] font-mono font-bold uppercase tracking-widest fs-text-subtle">
@@ -456,7 +471,7 @@ export function WorkspaceShell({
                       {NAV_ITEMS.filter((i) => i.group === groupName).map((item) => renderNavItem(item, true))}
                     </div>
                   ))}
-                </div>
+                </nav>
 
                 <div className="pt-3 border-t fs-divider space-y-2">
                   <div className="px-3 py-2 rounded-xl fs-surface-2 flex items-center justify-between text-[11px] font-mono">
@@ -486,10 +501,12 @@ export function WorkspaceShell({
           <header className="sticky top-0 z-30 min-h-[64px] px-3 sm:px-6 lg:px-8 py-2.5 border-b fs-divider fs-glass flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-3 min-w-0">
               <button
+                ref={mobileToggleBtnRef}
                 type="button"
                 onClick={() => setMobileOpen(true)}
                 className="lg:hidden p-2 rounded-xl fs-surface-2 fs-touch-target flex items-center justify-center"
                 aria-label="Open navigation menu"
+                aria-expanded={mobileOpen}
               >
                 <Menu className="w-4 h-4" />
               </button>
@@ -559,10 +576,13 @@ export function WorkspaceShell({
               {/* Activity / Incident Notifications Access */}
               <div className="relative" ref={alertsRef}>
                 <button
+                  ref={alertsBtnRef}
                   type="button"
                   onClick={() => setAlertsOpen((o) => !o)}
                   aria-label="Recent activity & incidents"
                   aria-expanded={alertsOpen}
+                  aria-haspopup="dialog"
+                  aria-controls="workspace-alerts-popover"
                   className="relative p-2 rounded-xl fs-surface-2 hover:border-[var(--fs-card-hover-border)] transition-colors fs-touch-target flex items-center justify-center"
                 >
                   <Bell
@@ -583,6 +603,9 @@ export function WorkspaceShell({
 
                 {alertsOpen && (
                   <div
+                    id="workspace-alerts-popover"
+                    role="dialog"
+                    aria-label="Recent live console events"
                     className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-3.5 space-y-3 z-50"
                     style={{
                       backgroundColor: 'var(--fs-surface)',
@@ -682,15 +705,110 @@ export function WorkspaceShell({
             </div>
           )}
 
+          {/* Unified Investigation Context & Workflow Breadcrumb Strip */}
+          {(['overview', 'upload', 'explorer', 'replay', 'chain', 'checkpoints', 'reports'].includes(activeTab) ||
+            Boolean(activeInvestigation)) && (
+            <div
+              className="mx-3 sm:mx-6 lg:mx-8 mt-4 px-3.5 py-2.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3 font-mono text-[11px]"
+              style={{
+                backgroundColor: 'var(--fs-surface-2)',
+                borderColor: 'var(--fs-border)',
+              }}
+            >
+              {/* Investigation Switcher & Status */}
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="uppercase tracking-wider text-[10px] fs-text-subtle font-bold">
+                  Investigation:
+                </span>
+                {investigations.length > 0 ? (
+                  <select
+                    aria-label="Active forensic investigation selector"
+                    value={activeInvestigationId || ''}
+                    onChange={(e) => onSelectInvestigation?.(e.target.value || null)}
+                    className="fs-input py-1 px-2 text-[11px] max-w-[230px]"
+                  >
+                    <option value="">All Evidence Vault</option>
+                    {investigations.map((inv) => (
+                      <option key={inv.investigation_id} value={inv.investigation_id}>
+                        {inv.filename} ({inv.investigation_id.slice(0, 10)} · {inv.verification_status})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="fs-text-muted">No uploaded investigation yet</span>
+                )}
+
+                {activeInvestigation && (
+                  <>
+                    <StatusIndicator
+                      size="xs"
+                      label={activeInvestigation.verification_status || 'UNVERIFIABLE'}
+                      tone={
+                        activeInvestigation.verification_status === 'VERIFIED'
+                          ? 'green'
+                          : activeInvestigation.verification_status === 'MODIFIED'
+                          ? 'red'
+                          : activeInvestigation.verification_status === 'MISSING'
+                          ? 'amber'
+                          : activeInvestigation.verification_status === 'PROCESSING ERROR'
+                          ? 'red'
+                          : 'amber'
+                      }
+                    />
+                    <span className="text-[10px] fs-text-subtle hidden sm:inline">
+                      {activeInvestigation.frame_count ?? 0} frames · {activeInvestigation.checkpoints_count ?? 0} CP
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Connected Workflow Stepper Breadcrumb */}
+              <nav aria-label="Forensic Investigation Workflow" className="flex flex-wrap items-center gap-1 text-[10px]">
+                {[
+                  { tab: 'upload', label: '1. Ingest & Verify' },
+                  { tab: 'explorer', label: '2. Frames' },
+                  { tab: 'replay', label: '3. Replay' },
+                  { tab: 'chain', label: '4. Chain' },
+                  { tab: 'checkpoints', label: '5. Checkpoints' },
+                  { tab: 'reports', label: '6. Export' },
+                ].map((step, i, arr) => {
+                  const isCur = activeTab === step.tab;
+                  return (
+                    <React.Fragment key={step.tab}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectTab(step.tab)}
+                        className="px-2 py-1 rounded-lg border transition-colors"
+                        style={{
+                          backgroundColor: isCur ? 'var(--fs-accent-soft)' : 'transparent',
+                          borderColor: isCur ? 'var(--fs-cyan)' : 'transparent',
+                          color: isCur ? 'var(--fs-cyan)' : 'var(--fs-text-muted)',
+                          fontWeight: isCur ? 700 : 500,
+                        }}
+                      >
+                        {step.label}
+                      </button>
+                      {i < arr.length - 1 && (
+                        <span className="fs-text-subtle select-none">/</span>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </nav>
+            </div>
+          )}
+
           {/* Active Page Outlet with Camera-Like Framer Motion Transition */}
           <AnimatePresence mode="wait">
             <motion.main
+              id="workspace-main-content"
+              tabIndex={-1}
               key={activeTab}
               initial={reducedMotion ? false : fsPageTransition.initial}
               animate={fsPageTransition.animate}
               exit={reducedMotion ? undefined : fsPageTransition.exit}
               transition={reducedMotion ? FS_TRANSITIONS.reduced : fsPageTransition.transition}
-              className="flex-1 p-3.5 sm:p-5 lg:p-7 max-w-[1600px] w-full mx-auto min-w-0"
+              className="flex-1 p-3.5 sm:p-5 lg:p-7 max-w-[1600px] w-full mx-auto min-w-0 focus:outline-none"
             >
               {children}
             </motion.main>

@@ -43,6 +43,9 @@ export default function DevicePairingModal({
   const [session, setSession] = useState(null);
   const [networkInfo, setNetworkInfo] = useState(null);
   const [deviceName, setDeviceName] = useState(defaultDeviceName);
+  const [deviceType, setDeviceType] = useState(() =>
+    String(defaultDeviceName || '').toLowerCase().includes('browser') ? 'browser_camera' : 'mobile_camera'
+  );
   const [selectedOrigin, setSelectedOrigin] = useState('');
   const [ttlSeconds] = useState(300);
   const [error, setError] = useState(null);
@@ -53,7 +56,7 @@ export default function DevicePairingModal({
   const canvasRef = useRef(null);
 
   const initSession = useCallback(
-    async ({ nameOverride = null, originOverride = null, ttlOverride = null } = {}) => {
+    async ({ nameOverride = null, originOverride = null, ttlOverride = null, typeOverride = null } = {}) => {
       try {
         setLoading(true);
         setError(null);
@@ -75,6 +78,7 @@ export default function DevicePairingModal({
         }
 
         const effName = (nameOverride !== null ? nameOverride : deviceName) || 'Mobile Camera';
+        const effType = typeOverride !== null ? typeOverride : deviceType;
         const effOrigin =
           originOverride !== null ? originOverride : selectedOrigin || net?.recommended_pairing_origin || null;
         const effTtl = ttlOverride !== null ? ttlOverride : ttlSeconds;
@@ -82,6 +86,7 @@ export default function DevicePairingModal({
         const res = await createPairingSession(effName, {
           ttlSeconds: effTtl,
           originOverride: effOrigin,
+          deviceType: effType,
         });
         setSession(res);
 
@@ -105,10 +110,14 @@ export default function DevicePairingModal({
 
   useEffect(() => {
     if (isOpen) {
+      const defType = String(defaultDeviceName || '').toLowerCase().includes('browser')
+        ? 'browser_camera'
+        : 'mobile_camera';
       setDeviceName(defaultDeviceName);
+      setDeviceType(defType);
       setNetworkInfo(null);
       setSelectedOrigin('');
-      initSession({ nameOverride: defaultDeviceName, originOverride: '' });
+      initSession({ nameOverride: defaultDeviceName, typeOverride: defType, originOverride: '' });
     } else {
       setSession(null);
       setPairedDevice(null);
@@ -359,46 +368,66 @@ export default function DevicePairingModal({
             </div>
           </div>
 
-          {/* Device Label & Host LAN Origin Controls */}
+          {/* Device Label, Type & Host LAN Origin Controls */}
           {!pairedDevice && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <label htmlFor="fs-pair-name" className="text-[11px] font-mono fs-text-muted">
-                    Device Name
+                    Display Name (label only)
                   </label>
-                  <div className="flex items-center gap-1">
-                    {['Phone 1', 'Phone 2'].map((slot) => (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {[
+                      { label: 'Phone 1', type: 'mobile_camera' },
+                      { label: 'Phone 2', type: 'mobile_camera' },
+                      { label: 'Browser 3', type: 'browser_camera' },
+                    ].map((slot) => (
                       <button
-                        key={slot}
+                        key={slot.label}
                         type="button"
                         onClick={() => {
-                          setDeviceName(slot);
-                          initSession({ nameOverride: slot, originOverride: selectedOrigin });
+                          setDeviceName(slot.label);
+                          setDeviceType(slot.type);
+                          initSession({ nameOverride: slot.label, typeOverride: slot.type, originOverride: selectedOrigin });
                         }}
                         disabled={loading}
                         className="px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold transition hover:brightness-110 disabled:opacity-50"
                         style={{
                           borderColor:
-                            deviceName === slot ? 'var(--fs-cyan)' : 'var(--fs-border)',
+                            deviceName === slot.label ? 'var(--fs-cyan)' : 'var(--fs-border)',
                           backgroundColor:
-                            deviceName === slot ? 'var(--fs-cyan-glow)' : 'var(--fs-surface-2)',
-                          color: deviceName === slot ? 'var(--fs-cyan)' : 'var(--fs-text-muted)',
+                            deviceName === slot.label ? 'var(--fs-cyan-glow)' : 'var(--fs-surface-2)',
+                          color: deviceName === slot.label ? 'var(--fs-cyan)' : 'var(--fs-text-muted)',
                         }}
                       >
-                        {slot}
+                        {slot.label}
                       </button>
                     ))}
                   </div>
                 </div>
-                <input
-                  id="fs-pair-name"
-                  type="text"
-                  value={deviceName}
-                  onChange={(e) => setDeviceName(e.target.value)}
-                  placeholder="e.g. Phone 1 (Angle A)"
-                  className="w-full fs-input"
-                />
+                <div className="flex gap-1.5">
+                  <input
+                    id="fs-pair-name"
+                    type="text"
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    placeholder="e.g. Phone 1 (Angle A)"
+                    className="flex-1 fs-input"
+                  />
+                  <select
+                    value={deviceType}
+                    onChange={(e) => {
+                      const nextT = e.target.value;
+                      setDeviceType(nextT);
+                      initSession({ nameOverride: deviceName, typeOverride: nextT, originOverride: selectedOrigin });
+                    }}
+                    aria-label="Camera device type"
+                    className="fs-input text-xs font-mono"
+                  >
+                    <option value="mobile_camera">Phone</option>
+                    <option value="browser_camera">Browser / Laptop</option>
+                  </select>
+                </div>
               </div>
               <div>
                 <label htmlFor="fs-pair-origin" className="text-[11px] font-mono fs-text-muted block mb-1.5">
@@ -421,7 +450,7 @@ export default function DevicePairingModal({
                   </datalist>
                   <button
                     type="button"
-                    onClick={() => initSession({ nameOverride: deviceName, originOverride: selectedOrigin })}
+                    onClick={() => initSession({ nameOverride: deviceName, typeOverride: deviceType, originOverride: selectedOrigin })}
                     disabled={loading}
                     className="px-3 py-2 text-xs font-mono font-bold rounded-xl text-white dark:text-[#0B0D12] shrink-0 transition hover:brightness-110 disabled:opacity-50"
                     style={{ backgroundImage: 'linear-gradient(110deg, var(--fs-cyan), var(--fs-blue))' }}
@@ -651,7 +680,7 @@ export default function DevicePairingModal({
                 <div className="space-y-1 leading-relaxed">
                   <p>
                     <strong style={{ color: 'var(--fs-text)' }}>Cryptographic Session Isolation:</strong>{' '}
-                    Each QR embeds only a short-lived, single-use pairing token (<code className="font-mono">?token=...</code>). After claiming, the phone receives a scoped reconnect token and independent FS1-LINK source chain — zero permanent credentials leave the host.
+                    Each QR embeds only a short-lived, single-use pairing token (<code className="font-mono">?token=...</code>). Display name is a human label only — device identity and origin are bound to a random <code className="font-mono">device_id</code>, <code className="font-mono">source_id</code>, and hashed reconnect token (never private signing keys).
                   </p>
                   {networkInfo?.secondary_viewer_url && (
                     <div className="inline-flex items-center gap-2 flex-wrap font-mono">

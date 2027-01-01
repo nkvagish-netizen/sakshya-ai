@@ -29,6 +29,30 @@ function getSessionStorageKey(token) {
   return `frameseal_mobile_session_${token}`;
 }
 
+async function computeSha256Hex(uint8Bytes) {
+  if (typeof window === 'undefined' || !window.crypto?.subtle || !uint8Bytes?.byteLength) {
+    return null;
+  }
+  try {
+    const buf = await window.crypto.subtle.digest('SHA-256', uint8Bytes);
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+}
+
+function base64ToUint8(dataUrl) {
+  const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
 function classifyCameraError(err) {
   if (typeof window !== 'undefined' && !window.isSecureContext) {
     return {
@@ -89,6 +113,8 @@ export default function MobileCameraView({ token, onExit }) {
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [hostUnreachable, setHostUnreachable] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(null);
+  const [backpressureDrops, setBackpressureDrops] = useState(0);
+  const [lastLatencyMs, setLastLatencyMs] = useState(null);
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -102,6 +128,7 @@ export default function MobileCameraView({ token, onExit }) {
   const hostUnreachableRef = useRef(false);
   const sealedCountRef = useRef(0);
   const clientSeqRef = useRef(0);
+  const ingestInFlightRef = useRef(false);
   const netFailStreakRef = useRef(0);
   const sampleIntervalRef = useRef(null);
   const heartbeatIntervalRef = useRef(null);
@@ -203,7 +230,7 @@ export default function MobileCameraView({ token, onExit }) {
       stopLoops();
       if (!dev?.device_id) return;
 
-      // Capture & cryptographically seal a forensic JPEG snapshot every 1000ms while video flows (never sent over WS)
+      // Capture & cryptographically seal a forensic JPEG snapshot every 1000ms with strict backpressure guard
       sampleIntervalRef.current = setInterval(async () => {
         if (
           unmountedRef.current ||
@@ -211,6 +238,10 @@ export default function MobileCameraView({ token, onExit }) {
           !canvasRef.current ||
           statusRef.current !== 'streaming'
         ) {
+          return;
+        }
+        if (ingestInFlightRef.current) {
+          setBackpressureDrops((d) => d + 1);
           return;
         }
         const video = videoRef.current;
@@ -223,19 +254,26 @@ export default function MobileCameraView({ token, onExit }) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
         const b64 = canvas.toDataURL('image/jpeg', 0.85);
+        const rawBytes = base64ToUint8(b64);
+        const clientFrameHash = await computeSha256Hex(rawBytes);
         clientSeqRef.current += 1;
         const seqToSend = clientSeqRef.current;
         if (typeof sessionStorage !== 'undefined' && token) {
           sessionStorage.setItem(`frameseal_seq_${token}`, String(seqToSend));
         }
 
+        ingestInFlightRef.current = true;
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         try {
           const res = await ingestDeviceFrame(dev.device_id, b64, {
             sessionId: dev.session_id,
             reconnectToken: dev.reconnect_token || null,
             clientSeq: seqToSend,
+            clientFrameHash,
             fps: 1.0,
           });
+          const rtt = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+          setLastLatencyMs(rtt);
           netFailStreakRef.current = 0;
           setHostUnreachable(false);
           sealedCountRef.current = res.source_total_frames || sealedCountRef.current + 1;
@@ -260,18 +298,23 @@ export default function MobileCameraView({ token, onExit }) {
             stopCameraTracks();
             releaseWakeLock();
           }
+        } finally {
+          ingestInFlightRef.current = false;
         }
       }, 1000);
 
-      // Keep session & heartbeat alive while connected/paused and detect host outages cleanly
+      // Keep session & heartbeat alive while connected/paused and measure API RTT cleanly
       heartbeatIntervalRef.current = setInterval(async () => {
         if (unmountedRef.current || statusRef.current === 'disconnected') return;
+        const hbT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         try {
           await sendDeviceHeartbeat(dev.device_id, {
             fps: statusRef.current === 'streaming' ? 1.0 : 0.0,
             frameCount: sealedCountRef.current,
+            latencyMs: lastLatencyMs,
             reconnectToken: dev.reconnect_token || null,
           });
+          setLastLatencyMs(Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - hbT0));
           if (hostUnreachableRef.current || statusRef.current === 'reconnecting') {
             setHostUnreachable(false);
             hostUnreachableRef.current = false;
@@ -802,6 +845,19 @@ export default function MobileCameraView({ token, onExit }) {
         >
           <Sun className="w-2.5 h-2.5" />
           <span>WAKE: {wakeLockState.toUpperCase()}</span>
+        </span>
+        {lastLatencyMs !== null && (
+          <span className="px-2 py-0.5 rounded-md border border-[#39D8E8]/35 text-[#39D8E8] shrink-0">
+            RTT: {lastLatencyMs}ms
+          </span>
+        )}
+        {backpressureDrops > 0 && (
+          <span className="px-2 py-0.5 rounded-md border border-[#FFB454]/40 text-[#FFB454] shrink-0">
+            BP DEFERRED: {backpressureDrops}
+          </span>
+        )}
+        <span className="px-2 py-0.5 rounded-md border border-[#55A6FF]/35 text-[#55A6FF] shrink-0">
+          LIVE CAPTURE · SESSION-BOUND
         </span>
       </div>
 

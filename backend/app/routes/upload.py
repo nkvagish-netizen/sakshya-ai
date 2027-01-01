@@ -6,7 +6,7 @@ import hashlib
 import mimetypes
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -15,10 +15,21 @@ from app.models.schemas import (
     AnalyzeVideoRequest,
     APIError,
     AssessmentRequest,
+    DuplicateCheckRequest,
     ExtractVideoRequest,
 )
 from app.security.auth import AuthPrincipal, require_host, require_observer_or_host
-from app.services.video_upload import ALLOWED_VIDEO_EXTENSIONS, _build_stages
+from app.security.hardening import (
+    ensure_within_directory,
+    sanitize_filename,
+    validate_upload_mime_type,
+)
+from app.services.video_upload import (
+    ALLOWED_VIDEO_EXTENSIONS,
+    _build_pipeline_stages,
+    _build_stages,
+    validate_video_magic_bytes,
+)
 
 router = APIRouter(prefix="/api", tags=["video-upload"])
 
@@ -26,35 +37,92 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks (never loads whole video into
 MAX_UPLOAD_SIZE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB limit
 
 
+@router.post("/videos/check-duplicate")
+async def check_duplicate_video(
+    request: Request,
+    payload: DuplicateCheckRequest = Body(...),
+    _principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
+    """Check whether a file already exists in the current session by SHA-256 or filename+size."""
+    ctx = request.app.state.ctx
+    existing = ctx.db.find_uploaded_video_by_meta(
+        filename=payload.filename,
+        file_size_bytes=payload.file_size_bytes,
+        file_sha256=payload.file_sha256,
+    )
+    if existing is None:
+        return {"is_duplicate": False, "existing_video": None, "investigation": None}
+    inv = ctx.db.get_investigation_by_upload(existing["upload_id"])
+    return {
+        "is_duplicate": True,
+        "existing_video": {
+            **existing,
+            "stream_url": f"/api/videos/{existing['upload_id']}/stream",
+        },
+        "investigation": inv,
+    }
+
+
 @router.post("/videos/upload")
 async def upload_video(
     request: Request,
     file: UploadFile = File(...),
+    duplicate_policy: Literal["allow", "reuse", "reject"] = Query(default="allow"),
     _principal: AuthPrincipal = Depends(require_host),
 ) -> dict[str, Any]:
     if not file.filename:
         raise APIError(400, "INVALID_VIDEO_FILE", "Uploaded file must have a filename.")
 
-    ext = Path(file.filename).suffix.lower()
+    upload_id = f"vid_{uuid.uuid4().hex[:12]}"
+    safe_filename = sanitize_filename(file.filename, fallback=f"{upload_id}.bin")
+    ext = Path(safe_filename).suffix.lower()
+    ctx = request.app.state.ctx
+    telemetry = getattr(ctx, "telemetry", None)
+
     if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code="UNSUPPORTED_VIDEO_FORMAT",
+                message=f"Rejected unsupported upload extension '{ext}'.",
+                severity="WARNING",
+                counter="video_processing_failures",
+                details={"ext": ext},
+            )
         raise APIError(
             400,
             "UNSUPPORTED_VIDEO_FORMAT",
             f"Unsupported video format '{ext}'. Supported: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}.",
         )
 
-    ctx = request.app.state.ctx
-    upload_id = f"vid_{uuid.uuid4().hex[:12]}"
-    dest_path = ctx.uploads.uploads_dir / f"{upload_id}{ext}"
+    mime_ok, mime_err = validate_upload_mime_type(file.content_type, ext)
+    if not mime_ok:
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code="UNSUPPORTED_MEDIA_TYPE",
+                message=mime_err,
+                severity="WARNING",
+                counter="video_processing_failures",
+                details={"ext": ext, "content_type": file.content_type},
+            )
+        raise APIError(415, "UNSUPPORTED_MEDIA_TYPE", mime_err)
+
+    temp_path = ensure_within_directory(ctx.uploads.uploads_dir, f".{upload_id}{ext}.part")
+    dest_path = ensure_within_directory(ctx.uploads.uploads_dir, f"{upload_id}{ext}")
 
     sha = hashlib.sha256()
     total_size = 0
+    container_format: str | None = None
     try:
-        with open(dest_path, "wb") as out:
+        with open(temp_path, "wb") as out:
             while True:
                 chunk = await file.read(CHUNK_SIZE)
                 if not chunk:
                     break
+                if total_size == 0:
+                    # Validate file header content signature before persisting payloads to disk
+                    container_format = validate_video_magic_bytes(chunk[:64], ext)
                 total_size += len(chunk)
                 if total_size > MAX_UPLOAD_SIZE_BYTES:
                     raise APIError(
@@ -64,31 +132,103 @@ async def upload_video(
                     )
                 out.write(chunk)
                 sha.update(chunk)
-    except APIError:
-        if dest_path.exists():
-            dest_path.unlink(missing_ok=True)
+    except APIError as exc:
+        temp_path.unlink(missing_ok=True)
+        dest_path.unlink(missing_ok=True)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code=exc.code,
+                message=exc.message,
+                severity="WARNING",
+                counter="video_processing_failures",
+                details={"upload_id": upload_id},
+            )
         raise
     except Exception as exc:
-        if dest_path.exists():
-            dest_path.unlink(missing_ok=True)
+        temp_path.unlink(missing_ok=True)
+        dest_path.unlink(missing_ok=True)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code="UPLOAD_FAILED",
+                message=f"Failed to stream upload '{upload_id}': {exc}",
+                severity="ERROR",
+                counter="video_processing_failures",
+                details={"upload_id": upload_id},
+            )
         raise APIError(500, "UPLOAD_FAILED", f"Failed to save uploaded video: {exc}") from exc
     finally:
         await file.close()
 
     if total_size == 0:
-        dest_path.unlink(missing_ok=True)
+        temp_path.unlink(missing_ok=True)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code="INVALID_VIDEO_FILE",
+                message="Rejected empty uploaded video file.",
+                severity="WARNING",
+                counter="video_processing_failures",
+                details={"upload_id": upload_id},
+            )
         raise APIError(400, "INVALID_VIDEO_FILE", "Uploaded video file is empty.")
 
+    digest = sha.hexdigest()
+    duplicate_existing = ctx.db.find_uploaded_video_by_sha256(digest)
+
+    if duplicate_existing is not None and duplicate_policy == "reject":
+        temp_path.unlink(missing_ok=True)
+        raise APIError(
+            409,
+            "DUPLICATE_VIDEO",
+            f"Identical video already uploaded as '{duplicate_existing['filename']}' (SHA-256 match).",
+            details={
+                "existing_upload_id": duplicate_existing["upload_id"],
+                "existing_investigation_id": duplicate_existing.get("investigation_id"),
+            },
+        )
+
+    if duplicate_existing is not None and duplicate_policy == "reuse":
+        temp_path.unlink(missing_ok=True)
+        inv = ctx.db.get_investigation_by_upload(duplicate_existing["upload_id"])
+        return {
+            **duplicate_existing,
+            "investigation_id": duplicate_existing.get("investigation_id")
+            or (inv.get("investigation_id") if inv else None),
+            "stream_url": f"/api/videos/{duplicate_existing['upload_id']}/stream",
+            "stage": "upload",
+            "stages": _build_stages("upload"),
+            "pipeline_stages": (inv.get("pipeline_stages") if inv else None)
+            or _build_pipeline_stages("metadata_extraction"),
+            "is_duplicate": True,
+            "reused_existing": True,
+            "duplicate_of": duplicate_existing["upload_id"],
+        }
+
     try:
+        temp_path.replace(dest_path)
         info = ctx.uploads.register_saved_upload(
             upload_id=upload_id,
-            filename=file.filename,
+            filename=safe_filename,
             file_path=dest_path,
             file_size_bytes=total_size,
-            file_sha256=sha.hexdigest(),
+            file_sha256=digest,
+            container_format=container_format,
+            duplicate_of=duplicate_existing,
         )
-    except APIError:
+    except APIError as exc:
+        temp_path.unlink(missing_ok=True)
         dest_path.unlink(missing_ok=True)
+        if telemetry is not None:
+            telemetry.record_event(
+                category="video_processing",
+                code=exc.code,
+                message=exc.message,
+                severity="WARNING",
+                counter="video_processing_failures",
+                details={"upload_id": upload_id},
+            )
         raise
 
     return {
@@ -96,6 +236,9 @@ async def upload_video(
         "stream_url": f"/api/videos/{upload_id}/stream",
         "stage": "upload",
         "stages": _build_stages("upload"),
+        "is_duplicate": duplicate_existing is not None,
+        "reused_existing": False,
+        "duplicate_of": duplicate_existing["upload_id"] if duplicate_existing else None,
     }
 
 
@@ -138,16 +281,20 @@ async def stream_uploaded_video(
     video = ctx.db.get_uploaded_video(upload_id)
     if video is None:
         raise APIError(404, "VIDEO_NOT_FOUND", f"Uploaded video '{upload_id}' not found.")
-    path = Path(video["file_path"])
+    try:
+        path = ensure_within_directory(ctx.uploads.uploads_dir, video["file_path"])
+    except ValueError as exc:
+        raise APIError(403, "INVALID_FILE_PATH", "Video file path failed directory containment validation.") from exc
     if not path.is_file():
         raise APIError(404, "VIDEO_FILE_MISSING", "Video file not found on disk.")
 
     media_type = mimetypes.guess_type(str(path))[0] or "video/mp4"
     file_size = path.stat().st_size
+    safe_dl_name = sanitize_filename(video.get("filename"), fallback=path.name)
     range_header = request.headers.get("range")
 
     if not range_header:
-        return FileResponse(path, media_type=media_type, filename=video["filename"])
+        return FileResponse(path, media_type=media_type, filename=safe_dl_name)
 
     try:
         range_spec = range_header.replace("bytes=", "").strip()
@@ -158,7 +305,7 @@ async def stream_uploaded_video(
         if start > end or start < 0:
             raise ValueError("Invalid range")
     except Exception:
-        return FileResponse(path, media_type=media_type, filename=video["filename"])
+        return FileResponse(path, media_type=media_type, filename=safe_dl_name)
 
     content_length = end - start + 1
 
@@ -194,6 +341,7 @@ async def analyze_uploaded_video(
         upload_id,
         mode=payload.mode.value,
         reference_id=payload.reference_id,
+        investigation_id=payload.investigation_id,
         extract_fps=payload.extract_fps,
         max_frames=payload.max_frames,
         jpeg_quality=payload.jpeg_quality,

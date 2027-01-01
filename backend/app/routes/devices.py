@@ -10,7 +10,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from app.config import CERTS_DIR, FRONTEND_PORT, PORT
+from app.config import CERTS_DIR, FRONTEND_PORT, MAX_DEVICE_FRAME_BYTES, PORT
 from app.database.db import ClientHashMismatchError, SequenceConflictError
 from app.models.schemas import (
     AlertSeverity,
@@ -29,6 +29,7 @@ from app.models.schemas import (
     PairingSessionResponse,
 )
 from app.routes import signaling
+from app.security.hardening import PayloadTooLargeError, validate_frame_payload_bytes
 from app.security.auth import (
     AuthPrincipal,
     authorize_camera_or_host,
@@ -141,9 +142,19 @@ async def create_pairing_session(
 ) -> PairingSessionResponse:
     ctx = request.app.state.ctx
     ctx.db.cleanup_sessions(purge_disconnected=False)
+    active_count = ctx.db.count_active_remote_cameras()
+    if active_count >= 4:
+        raise HTTPException(
+            status_code=409,
+            detail="Maximum of 4 simultaneous camera devices active in this session. Disconnect or purge an existing device first.",
+        )
+    demo = ctx.db.get_demo_session()
     session = ctx.db.create_pairing_session(
         device_name=body.device_name or "Mobile Camera",
         ttl_seconds=body.ttl_seconds,
+        device_type=body.device_type,
+        parent_session_id=demo.get("demo_session_id"),
+        investigation_id=body.investigation_id,
     )
 
     pairing_url, https_enabled = _build_pairing_url(
@@ -160,6 +171,8 @@ async def create_pairing_session(
             "device_id": session["device_id"],
             "source_id": session["source_id"],
             "device_name": session["device_name"],
+            "device_type": session["device_type"],
+            "parent_session_id": session.get("parent_session_id"),
             "expires_at": session["expires_at"],
             "expires_in_sec": session["expires_in_sec"],
             "status": session["status"],
@@ -172,6 +185,8 @@ async def create_pairing_session(
         device_id=session["device_id"],
         source_id=session["source_id"],
         device_name=session["device_name"],
+        device_type=session["device_type"],
+        parent_session_id=session.get("parent_session_id"),
         pairing_url=pairing_url,
         expires_at=session["expires_at"],
         expires_in_sec=session["expires_in_sec"],
@@ -199,6 +214,8 @@ async def get_pairing_session(
         device_id=session["device_id"],
         source_id=session.get("source_id"),
         device_name=session["device_name"],
+        device_type=session.get("device_type", "mobile_camera"),
+        parent_session_id=session.get("parent_session_id"),
         pairing_url=pairing_url,
         expires_at=session["expires_at"],
         expires_in_sec=session.get("expires_in_sec", 0),
@@ -238,10 +255,12 @@ async def complete_pairing(
         "device_id": session["device_id"],
         "source_id": session["source_id"],
         "device_name": session["device_name"],
-        "device_type": "mobile_camera",
+        "device_type": session.get("device_type", "mobile_camera"),
         "channel_id": session["channel_id"],
         "status": "paired",
         "session_id": session["session_id"],
+        "parent_session_id": session.get("parent_session_id"),
+        "origin_assurance": "LIVE_CAPTURE_SESSION_BOUND",
     }
     ctx.ws.broadcast_threadsafe("device_paired", paired_payload)
     _emit_device_connected(ctx, {**paired_payload, "status": "connected"})
@@ -252,9 +271,13 @@ async def complete_pairing(
         device_id=session["device_id"],
         source_id=session["source_id"],
         device_name=session["device_name"],
+        device_type=session.get("device_type", "mobile_camera"),
         channel_id=session["channel_id"],
         status=session["status"],
         session_id=session["session_id"],
+        parent_session_id=session.get("parent_session_id"),
+        investigation_id=session.get("investigation_id"),
+        origin_assurance="LIVE_CAPTURE_SESSION_BOUND",
         reconnect_token=session["reconnect_token"],
         session_expires_at=session["session_expires_at"],
         signaling_ws_url=signaling_ws_url,
@@ -412,6 +435,7 @@ async def device_heartbeat(
         device_id=device_id,
         fps=body.fps or 0.0,
         frame_count=body.frame_count,
+        latency_ms=body.latency_ms,
     )
     if not updated and not dev:
         ctx.db.register_device(device_id=device_id, device_name=f"Device {device_id[:8]}", status="connected")
@@ -438,6 +462,7 @@ async def ingest_device_frame(
 ) -> DeviceIngestFrameResponse:
     authorize_camera_or_host(request, device_id, body_reconnect_token=body.reconnect_token)
     ctx = request.app.state.ctx
+    telemetry = getattr(ctx, "telemetry", None)
 
     raw_b64 = body.image_base64
     if "," in raw_b64:
@@ -445,8 +470,29 @@ async def ingest_device_frame(
 
     try:
         frame_bytes = base64.b64decode(raw_b64)
+        validate_frame_payload_bytes(frame_bytes, max_bytes=MAX_DEVICE_FRAME_BYTES)
+    except PayloadTooLargeError as exc:
+        if telemetry is not None:
+            telemetry.record_event(
+                category="stream",
+                code="FRAME_PAYLOAD_TOO_LARGE",
+                message=str(exc),
+                severity="WARNING",
+                counter="stream_failures",
+                details={"device_id": device_id},
+            )
+        raise HTTPException(status_code=413, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {exc}")
+        if telemetry is not None:
+            telemetry.record_event(
+                category="stream",
+                code="INVALID_FRAME_PAYLOAD",
+                message=f"Rejected device frame for '{device_id}': {exc}",
+                severity="WARNING",
+                counter="stream_failures",
+                details={"device_id": device_id},
+            )
+        raise HTTPException(status_code=400, detail=f"Invalid frame image data: {exc}")
 
     # Emit frame_captured event on receipt before cryptographic sealing
     dev_snap = ctx.db.get_device(device_id)
@@ -562,7 +608,7 @@ async def ingest_device_frame(
             "source_id": result["source_id"],
             "device_id": device_id,
             "source_device": device_id,
-            "source_type": "mobile_camera",
+            "source_type": dev_snap.get("device_type", "mobile_camera") if dev_snap else "mobile_camera",
             "session_id": result["session_id"],
             "frame_id": result["frame_id"],
             "sequence_index": result["sequence_index"],

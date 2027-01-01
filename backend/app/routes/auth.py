@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
 from app.config import (
+    BACKUPS_DIR,
     CERTS_DIR,
     CHAIN_PROTOCOL,
     FRONTEND_PORT,
@@ -31,6 +32,7 @@ from app.security.auth import (
     require_observer_or_host,
     resolve_http_principal,
 )
+from app.security.hardening import get_resource_snapshot
 from app.services.network import resolve_pairing_origin
 
 router = APIRouter(tags=["auth", "health"])
@@ -337,6 +339,25 @@ async def create_ws_ticket_endpoint(
     )
 
 
+@router.get("/api/auth/sessions")
+async def list_live_sessions_endpoint(
+    request: Request,
+    limit: int = Query(default=30, ge=1, le=100),
+    _principal: AuthPrincipal = Depends(require_observer_or_host),
+) -> dict[str, Any]:
+    """Return persisted active and ended live multi-device capture sessions with frame/device summaries."""
+    ctx = request.app.state.ctx
+    sessions = ctx.db.list_live_sessions(limit=limit)
+    return {
+        "total": len(sessions),
+        "origin_assurance_note": (
+            "Live capture records are session-bound from ingestion via pairing reconnect tokens and server Ed25519 signing, "
+            "distinct from hardware-attested sensor-origin signatures."
+        ),
+        "sessions": sessions,
+    }
+
+
 @router.get("/api/system/health")
 async def operational_health_endpoint(
     request: Request,
@@ -356,8 +377,27 @@ async def operational_health_endpoint(
     demo = ctx.db.get_demo_session()
     obs_counts = ctx.db.count_active_observers()
     pub_id = ctx.signer.get_public_identity()
+    telemetry = getattr(ctx, "telemetry", None)
+    telemetry_snap = telemetry.snapshot(limit=15) if telemetry is not None else None
+    backups_dir = getattr(ctx, "backups_dir", BACKUPS_DIR)
+    observability: dict[str, Any] = {
+        "counters": telemetry_snap["counters"] if telemetry_snap else {},
+        "started_at_utc": telemetry_snap["started_at_utc"] if telemetry_snap else None,
+    }
+    if principal.role == Role.HOST:
+        observability["recent_events"] = telemetry_snap["recent_events"] if telemetry_snap else []
+        observability["resources"] = get_resource_snapshot(
+            {
+                "data": ctx.db.db_path.parent,
+                "uploads": ctx.uploads.uploads_dir,
+                "backups": backups_dir,
+            }
+        )
 
-    mobile_devices = [d for d in devices if d.get("device_type") == "mobile_camera"]
+    mobile_devices = [
+        d for d in devices
+        if d.get("device_type") in ("mobile_camera", "browser_camera", "laptop_camera")
+    ]
     connected_sources = sum(1 for s in sources if s.get("status") not in ("disconnected", "expired", "idle"))
     streaming_sources = sum(1 for s in sources if s.get("status") == "streaming")
 
@@ -417,4 +457,36 @@ async def operational_health_endpoint(
             "auth_method": principal.auth_method,
             "expires_at": principal.expires_at,
         },
+        "observability": observability,
+    }
+
+
+@router.post("/api/system/backup")
+async def create_database_backup_endpoint(
+    request: Request,
+    label: Optional[str] = Query(default=None, max_length=32),
+    _principal: AuthPrincipal = Depends(require_host),
+) -> dict[str, Any]:
+    """Create an atomic, WAL-consistent SQLite backup verified with PRAGMA quick_check (Host-only)."""
+    ctx = request.app.state.ctx
+    backups_dir = getattr(ctx, "backups_dir", BACKUPS_DIR)
+    backup = ctx.db.create_backup(backups_dir, label=label)
+    return {
+        "status": "ok",
+        "backup": backup,
+    }
+
+
+@router.get("/api/system/backups")
+async def list_database_backups_endpoint(
+    request: Request,
+    _principal: AuthPrincipal = Depends(require_host),
+) -> dict[str, Any]:
+    """List verified SQLite backups stored on the host (Host-only)."""
+    ctx = request.app.state.ctx
+    backups_dir = getattr(ctx, "backups_dir", BACKUPS_DIR)
+    backups = ctx.db.list_backups(backups_dir)
+    return {
+        "total": len(backups),
+        "backups": backups,
     }
